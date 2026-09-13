@@ -8,3 +8,6 @@ remotely-sync/
 .agent/scratch/
 *_scratch.md
 
+# Go build outputs
+s3-gateway/data/
+s3-gateway/s3-gateway
