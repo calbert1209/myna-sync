@@ -1,0 +1,10 @@
+.DS_Store
+
+remotely-save/
+remotely-sync/
+
+# Local agent scratch & temporary plans
+.scratch/
+.agent/scratch/
+*_scratch.md
+
