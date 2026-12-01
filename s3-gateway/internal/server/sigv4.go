@@ -102,34 +102,48 @@ func validateSigV4At(r *http.Request, cfg SigV4Config, now time.Time) error {
 		return err
 	}
 
-	canonicalURI := r.URL.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
 	canonicalQuery := buildCanonicalQueryString(r.URL.RawQuery)
 	canonicalHeaders := buildCanonicalHeaders(r, strings.Split(signedHeadersStr, ";"))
-
-	canonicalRequest := strings.Join([]string{
-		r.Method,
-		canonicalURI,
-		canonicalQuery,
-		canonicalHeaders,
-		signedHeadersStr,
-		hashedPayload,
-	}, "\n")
-
 	scope := fmt.Sprintf("%s/%s/%s/aws4_request", dateStamp, region, service)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		hashSHA256([]byte(canonicalRequest)),
-	}, "\n")
-
 	signingKey := getSignatureKey(cfg.SecretAccessKey, dateStamp, region, service)
-	expectedSig := hex.EncodeToString(sign(signingKey, stringToSign))
 
-	if !hmac.Equal([]byte(strings.ToLower(signature)), []byte(expectedSig)) {
+	uriCandidates := []string{awsURIEncodePath(r.URL.Path)}
+	if escaped := r.URL.EscapedPath(); escaped != "" && escaped != uriCandidates[0] {
+		uriCandidates = append(uriCandidates, escaped)
+	} else if uriCandidates[0] == "" {
+		uriCandidates[0] = "/"
+	}
+
+	sigLower := []byte(strings.ToLower(signature))
+	matched := false
+	for _, canonicalURI := range uriCandidates {
+		if canonicalURI == "" {
+			canonicalURI = "/"
+		}
+		canonicalRequest := strings.Join([]string{
+			r.Method,
+			canonicalURI,
+			canonicalQuery,
+			canonicalHeaders,
+			signedHeadersStr,
+			hashedPayload,
+		}, "\n")
+
+		stringToSign := strings.Join([]string{
+			"AWS4-HMAC-SHA256",
+			amzDate,
+			scope,
+			hashSHA256([]byte(canonicalRequest)),
+		}, "\n")
+
+		expectedSig := hex.EncodeToString(sign(signingKey, stringToSign))
+		if hmac.Equal(sigLower, []byte(expectedSig)) {
+			matched = true
+			break
+		}
+	}
+
+	if !matched {
 		return fmt.Errorf("signature mismatch")
 	}
 
@@ -230,6 +244,17 @@ func buildCanonicalHeaders(r *http.Request, signedHeaders []string) string {
 
 func normalizeHeaderSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func awsURIEncodePath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	segments := strings.Split(p, "/")
+	for i, seg := range segments {
+		segments[i] = awsURIEncode(seg)
+	}
+	return strings.Join(segments, "/")
 }
 
 func awsURIEncode(s string) string {

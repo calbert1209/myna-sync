@@ -78,6 +78,21 @@ func TestValidateSigV4(t *testing.T) {
 		}
 	})
 
+	t.Run("special chars in key encoded per AWS SigV4 spec", func(t *testing.T) {
+		payload := []byte("# Notes")
+		// Simulate JS @aws-sdk/signature-v4 which encodes commas, apostrophes, parens, ampersands
+		rawPath := "/vault/docs/Issues%2C%20Risks%2C%20Assumptions%20%26%20Constraints%20%28RAM%29%27s.md"
+		req := httptest.NewRequest(http.MethodPut, "http://localhost:8080"+rawPath, bytes.NewReader(payload))
+		req.URL.RawPath = rawPath
+		signTestRequest(t, req, payload, cfg.AccessKeyID, cfg.SecretAccessKey, cfg.Region, now)
+		// Clear RawPath as net/http server does when sub-delims are decoded
+		req.URL.RawPath = ""
+
+		if err := validateSigV4At(req, cfg, now); err != nil {
+			t.Fatalf("expected valid signature for special chars, got: %v", err)
+		}
+	})
+
 	t.Run("options preflight allowed without auth", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodOptions, "http://localhost:8080/vault/note.md", nil)
 		if err := validateSigV4At(req, cfg, now); err != nil {
