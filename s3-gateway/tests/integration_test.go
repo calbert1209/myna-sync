@@ -419,3 +419,24 @@ func TestInvalidSigV4Rejected(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden, got: %v", err)
 	}
 }
+
+func TestHealthzEndpoint(t *testing.T) {
+	ts, _ := setupTestServer(t)
+
+	resp, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("ReadAll /healthz failed: %v", err)
+	}
+	if !strings.Contains(string(body), `"status":"ok"`) {
+		t.Fatalf("unexpected /healthz body: %q", string(body))
+	}
+}

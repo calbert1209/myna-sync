@@ -1,0 +1,5 @@
+data/
+s3-gateway
+*.exe
+.git
+.DS_Store

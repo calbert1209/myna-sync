@@ -1,0 +1,55 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: s3-gateway
+  labels:
+    cloud.googleapis.com/location: REGION_PLACEHOLDER
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+    spec:
+      serviceAccountName: SERVICE_ACCOUNT_EMAIL_PLACEHOLDER
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      containers:
+        - image: gcr.io/PROJECT_ID_PLACEHOLDER/s3-gateway:latest
+          ports:
+            - name: http1
+              containerPort: 8080
+          env:
+            - name: STORAGE_BACKEND
+              value: gcs
+            - name: GCS_BUCKET_NAME
+              value: BUCKET_NAME_PLACEHOLDER
+            - name: AWS_REGION
+              value: REGION_PLACEHOLDER
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: s3-access-key-id
+                  key: latest
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: s3-secret-access-key
+                  key: latest
+          resources:
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 0
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30
+            failureThreshold: 3
