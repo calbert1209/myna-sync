@@ -25,7 +25,7 @@ func NewServer(driver storage.StorageDriver, auth SigV4Config) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
+	if r.Method == http.MethodGet && r.URL.Path == "/_health" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))

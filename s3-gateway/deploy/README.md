@@ -24,7 +24,7 @@ chmod +x ./deploy.sh
 ## Security Model
 - **Workload Identity**: Cloud Run runs under a dedicated Service Account (`s3-gateway-sa@<PROJECT_ID>.iam.gserviceaccount.com`) granted `roles/storage.objectAdmin` scoped exclusively to `gs://<BUCKET_NAME>`.
 - **Secret Manager**: `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` are stored in GCP Secret Manager and injected into Cloud Run at runtime.
-- **Unauthenticated Cloud Run Ingress**: `--allow-unauthenticated` lets Obsidian clients reach the endpoint over HTTPS; all S3 API requests are authenticated by `s3-gateway`'s AWS SigV4 middleware (while `/healthz` remains open for Cloud Run probes).
+- **Unauthenticated Cloud Run Ingress**: `--allow-unauthenticated` lets Obsidian clients reach the endpoint over HTTPS; all S3 API requests are authenticated by `s3-gateway`'s AWS SigV4 middleware (while `/_health` remains open for Cloud Run probes).
 
 ## Declarative Knative Spec
 If you prefer declarative `gcloud run services replace`, fill in the placeholders in [`service.yaml`](./service.yaml) and run:

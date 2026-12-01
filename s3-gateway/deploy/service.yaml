@@ -42,14 +42,14 @@ spec:
               memory: 256Mi
           startupProbe:
             httpGet:
-              path: /healthz
+              path: /_health
               port: 8080
             initialDelaySeconds: 0
             periodSeconds: 5
             failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /_health
               port: 8080
             periodSeconds: 30
             failureThreshold: 3

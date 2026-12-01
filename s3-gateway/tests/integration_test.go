@@ -423,20 +423,111 @@ func TestInvalidSigV4Rejected(t *testing.T) {
 func TestHealthzEndpoint(t *testing.T) {
 	ts, _ := setupTestServer(t)
 
-	resp, err := http.Get(ts.URL + "/healthz")
+	resp, err := http.Get(ts.URL + "/_health")
 	if err != nil {
-		t.Fatalf("GET /healthz failed: %v", err)
+		t.Fatalf("GET /_health failed: %v", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /healthz status = %d, want 200", resp.StatusCode)
+		t.Fatalf("GET /_health status = %d, want 200", resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("ReadAll /healthz failed: %v", err)
+		t.Fatalf("ReadAll /_health failed: %v", err)
 	}
 	if !strings.Contains(string(body), `"status":"ok"`) {
-		t.Fatalf("unexpected /healthz body: %q", string(body))
+		t.Fatalf("unexpected /_health body: %q", string(body))
+	}
+}
+
+func TestLiveE2E(t *testing.T) {
+	endpoint := os.Getenv("S3_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("S3_ENDPOINT not set; skipping live E2E test")
+	}
+	bucket := os.Getenv("S3_BUCKET")
+	if bucket == "" {
+		t.Fatalf("S3_BUCKET must be set when S3_ENDPOINT is set")
+	}
+	accessKey := os.Getenv("S3_ACCESS_KEY_ID")
+	if accessKey == "" {
+		accessKey = os.Getenv("AWS_ACCESS_KEY_ID")
+	}
+	secretKey := os.Getenv("S3_SECRET_ACCESS_KEY")
+	if secretKey == "" {
+		secretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
+	}
+	region := os.Getenv("AWS_REGION")
+	if region == "" {
+		region = os.Getenv("AWS_DEFAULT_REGION")
+	}
+	if region == "" {
+		region = "us-central1"
+	}
+
+	cfg, err := config.LoadDefaultConfig(context.Background(),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
+		config.WithRegion(region),
+	)
+	if err != nil {
+		t.Fatalf("LoadDefaultConfig failed: %v", err)
+	}
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = true
+	})
+
+	ctx := context.Background()
+	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatalf("HeadBucket failed: %v", err)
+	}
+	if _, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(10)}); err != nil {
+		t.Fatalf("ListObjectsV2 failed: %v", err)
+	}
+
+	key := fmt.Sprintf("rs-e2e-check-%d.txt", time.Now().Unix())
+	payload := []byte(fmt.Sprintf("obsidian-e2e-payload-%d\n", time.Now().Unix()))
+	meta := map[string]string{
+		"mtime":             "1700000000.123",
+		"ctime":             "1699999000.456",
+		"modification_time": "1700000000123",
+	}
+
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:   aws.String(bucket),
+		Key:      aws.String(key),
+		Body:     bytes.NewReader(payload),
+		Metadata: meta,
+	}); err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
+			Bucket: aws.String(bucket),
+			Key:    aws.String(key),
+		})
+	})
+
+	headRes, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatalf("HeadObject failed: %v", err)
+	}
+	if headRes.Metadata["mtime"] != meta["mtime"] {
+		t.Fatalf("HeadObject mtime = %q, want %q", headRes.Metadata["mtime"], meta["mtime"])
+	}
+
+	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatalf("GetObject failed: %v", err)
+	}
+	got, err := io.ReadAll(getRes.Body)
+	_ = getRes.Body.Close()
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("GetObject payload mismatch: err=%v", err)
+	}
+
+	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}); err != nil {
+		t.Fatalf("DeleteObject failed: %v", err)
 	}
 }

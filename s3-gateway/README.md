@@ -8,7 +8,7 @@ Lightweight, S3-compatible Go gateway service for **remotely-save** and **remote
 - **S3 REST API**: `HeadBucket`, `ListObjectsV2` (pagination + prefix), `HeadObject`, `GetObject`, `PutObject` (including 0-byte folder markers), `DeleteObject`, and 4-part Multipart Uploads (`CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`).
 - **AWS SigV4 Authentication**: Full `AWS4-HMAC-SHA256` signature verification with `±15m` clock-skew validation.
 - **Metadata Preservation**: Preserves `x-amz-meta-mtime`, `x-amz-meta-ctime`, and `x-amz-meta-modification_time` for millisecond-accurate Obsidian sync.
-- **Cloud Run Ready**: Unauthenticated `/healthz` probe, graceful `SIGTERM` shutdown, streaming GCS uploads & `Compose` multipart assembly, and multi-stage `Dockerfile`.
+- **Cloud Run Ready**: Unauthenticated `/_health` probe, graceful `SIGTERM` shutdown, streaming GCS uploads & `Compose` multipart assembly, and multi-stage `Dockerfile`.
 
 ---
 
