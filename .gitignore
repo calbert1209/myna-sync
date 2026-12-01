@@ -11,3 +11,5 @@ remotely-sync/
 # Go build outputs
 s3-gateway/data/
 s3-gateway/s3-gateway
+
+.env
