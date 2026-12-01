@@ -480,7 +480,8 @@ func TestLiveE2E(t *testing.T) {
 
 	ctx := context.Background()
 	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
-		t.Fatalf("HeadBucket failed: %v", err)
+		_, listErr := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(10)})
+		t.Fatalf("HeadBucket failed: %v (ListObjectsV2 diagnostic: %v)", err, listErr)
 	}
 	if _, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(10)}); err != nil {
 		t.Fatalf("ListObjectsV2 failed: %v", err)

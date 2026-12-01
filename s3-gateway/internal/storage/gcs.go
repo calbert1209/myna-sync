@@ -3,14 +3,17 @@ package storage
 import (
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 )
 
@@ -48,6 +51,21 @@ func NewGCSDriver(ctx context.Context, bucketName string) (*GCSDriver, error) {
 func (g *GCSDriver) HeadBucket(ctx context.Context, bucket string) error {
 	bkt := g.client.Bucket(g.bucketName)
 	_, err := bkt.Attrs(ctx)
+	if err == nil {
+		return nil
+	}
+
+	// Service accounts with roles/storage.objectAdmin lack storage.buckets.get
+	// (causing Attrs to return 403), but still have storage.objects.list.
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) && gErr.Code == http.StatusForbidden {
+		it := bkt.Objects(ctx, &storage.Query{})
+		_, listErr := it.Next()
+		if listErr == nil || errors.Is(listErr, iterator.Done) {
+			return nil
+		}
+		return listErr
+	}
 	return err
 }
 

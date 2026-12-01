@@ -5,7 +5,16 @@ S3_ENDPOINT="${S3_ENDPOINT:?Set S3_ENDPOINT (e.g. https://s3-gateway-xxxx.a.run.
 S3_BUCKET="${S3_BUCKET:?Set S3_BUCKET to your bucket name}"
 S3_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}"
 S3_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}"
-AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-central1}}"
+
+if [[ -z "${AWS_REGION:-}" && -z "${AWS_DEFAULT_REGION:-}" ]]; then
+  if [[ "${S3_ENDPOINT}" =~ \.([a-z]+-[a-z0-9]+)\.run\.app ]]; then
+    AWS_REGION="${BASH_REMATCH[1]}"
+  else
+    AWS_REGION="us-central1"
+  fi
+else
+  AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION}}"
+fi
 
 if [[ -z "${S3_ACCESS_KEY_ID}" || -z "${S3_SECRET_ACCESS_KEY}" ]]; then
   echo "Error: Set S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY (or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)" >&2

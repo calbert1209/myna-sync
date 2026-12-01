@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -39,6 +40,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := ValidateSigV4(r, s.auth); err != nil {
+		log.Printf("SigV4 rejected %s %s: %v", r.Method, r.URL.Path, err)
 		s.sendError(w, http.StatusForbidden, "AccessDenied", err.Error(), r.URL.Path)
 		return
 	}

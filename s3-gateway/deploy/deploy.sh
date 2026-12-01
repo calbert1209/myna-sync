@@ -38,10 +38,13 @@ if ! gcloud iam service-accounts describe "${SA_EMAIL}" >/dev/null 2>&1; then
     --display-name="S3 Gateway Cloud Run Service Account"
 fi
 
-echo "==> Granting roles/storage.objectAdmin on gs://${BUCKET_NAME} to ${SA_EMAIL}..."
+echo "==> Granting roles/storage.objectAdmin and roles/storage.legacyBucketReader on gs://${BUCKET_NAME} to ${SA_EMAIL}..."
 gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
   --member="serviceAccount:${SA_EMAIL}" \
   --role="roles/storage.objectAdmin" >/dev/null
+gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/storage.legacyBucketReader" >/dev/null
 
 ensure_secret() {
   local secret_name="$1"
