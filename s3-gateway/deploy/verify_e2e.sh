@@ -7,7 +7,9 @@ S3_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}"
 S3_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}"
 
 if [[ -z "${AWS_REGION:-}" && -z "${AWS_DEFAULT_REGION:-}" ]]; then
-  if [[ "${S3_ENDPOINT}" =~ \.([a-z]+-[a-z0-9]+)\.run\.app ]]; then
+  if [[ -n "${REGION:-}" ]]; then
+    AWS_REGION="${REGION}"
+  elif [[ "${S3_ENDPOINT}" =~ \.([a-z]+-[a-z0-9]+)\.run\.app ]]; then
     AWS_REGION="${BASH_REMATCH[1]}"
   else
     AWS_REGION="us-central1"
