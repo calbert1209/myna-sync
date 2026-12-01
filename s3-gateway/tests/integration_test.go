@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,12 +20,14 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"s3-gateway/internal/server"
 	"s3-gateway/internal/storage"
 )
 
 func setupTestServer(t *testing.T) (*httptest.Server, *s3.Client) {
+	t.Helper()
 	tempDir, err := os.MkdirTemp("", "s3-test-*")
 	if err != nil {
 		t.Fatalf("Failed to create temp dir: %v", err)
@@ -169,13 +175,142 @@ func TestCheckConnectCommonOps(t *testing.T) {
 	}
 }
 
-func TestMultipartUpload5MB(t *testing.T) {
+func TestMetadataPreservation(t *testing.T) {
+	_, client := setupTestServer(t)
+	ctx := context.Background()
+	bucket := "meta-bucket"
+	key := "notes/daily note.md"
+
+	expectedMeta := map[string]string{
+		"mtime":             "1700000000.123",
+		"ctime":             "1699999000.456",
+		"modification_time": "1700000000123",
+	}
+
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:   aws.String(bucket),
+		Key:      aws.String(key),
+		Body:     strings.NewReader("# Daily Note"),
+		Metadata: expectedMeta,
+	})
+	if err != nil {
+		t.Fatalf("PutObject failed: %v", err)
+	}
+
+	headRes, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		t.Fatalf("HeadObject failed: %v", err)
+	}
+
+	for k, want := range expectedMeta {
+		if got := headRes.Metadata[k]; got != want {
+			t.Fatalf("HeadObject metadata[%q] = %q, want %q", k, got, want)
+		}
+	}
+
+	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		t.Fatalf("GetObject failed: %v", err)
+	}
+	defer getRes.Body.Close()
+
+	for k, want := range expectedMeta {
+		if got := getRes.Metadata[k]; got != want {
+			t.Fatalf("GetObject metadata[%q] = %q, want %q", k, got, want)
+		}
+	}
+}
+
+func TestListObjectsV2Pagination(t *testing.T) {
+	_, client := setupTestServer(t)
+	ctx := context.Background()
+	bucket := "page-bucket"
+
+	keys := []string{"a.md", "b.md", "c.md", "d.md", "e.md"}
+	for _, k := range keys {
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: aws.String(bucket),
+			Key:    aws.String(k),
+			Body:   strings.NewReader("content-" + k),
+		})
+		if err != nil {
+			t.Fatalf("PutObject %s failed: %v", k, err)
+		}
+	}
+
+	var gotKeys []string
+	var token *string
+	pages := 0
+	for {
+		pages++
+		res, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket:            aws.String(bucket),
+			MaxKeys:           aws.Int32(2),
+			ContinuationToken: token,
+		})
+		if err != nil {
+			t.Fatalf("ListObjectsV2 page %d failed: %v", pages, err)
+		}
+		for _, obj := range res.Contents {
+			gotKeys = append(gotKeys, *obj.Key)
+		}
+		if res.IsTruncated == nil || !*res.IsTruncated {
+			break
+		}
+		if res.NextContinuationToken == nil || *res.NextContinuationToken == "" {
+			t.Fatalf("expected NextContinuationToken when IsTruncated=true")
+		}
+		token = res.NextContinuationToken
+	}
+
+	if pages != 3 {
+		t.Fatalf("expected 3 pages, got %d", pages)
+	}
+	if strings.Join(gotKeys, ",") != strings.Join(keys, ",") {
+		t.Fatalf("paginated keys = %v, want %v", gotKeys, keys)
+	}
+}
+
+func TestCORSPreflight(t *testing.T) {
+	ts, _ := setupTestServer(t)
+
+	req, err := http.NewRequest(http.MethodOptions, ts.URL+"/vault-bucket/test.md", nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req.Header.Set("Origin", "app://obsidian.md")
+	req.Header.Set("Access-Control-Request-Method", "PUT")
+	req.Header.Set("Access-Control-Request-Headers", "authorization,x-amz-date,x-amz-meta-mtime")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("OPTIONS request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("OPTIONS status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "app://obsidian.md" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, "app://obsidian.md")
+	}
+	if expose := resp.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(expose, "ETag") || !strings.Contains(expose, "x-amz-meta-mtime") {
+		t.Fatalf("Access-Control-Expose-Headers missing expected headers: %q", expose)
+	}
+}
+
+func TestMultipartUploadConcurrentGreaterThan5MB(t *testing.T) {
 	_, client := setupTestServer(t)
 	ctx := context.Background()
 	bucket := "mp-bucket"
 	key := "large-file.bin"
 
-	// Create Multipart Upload
 	createRes, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
@@ -185,38 +320,102 @@ func TestMultipartUpload5MB(t *testing.T) {
 	}
 	uploadID := *createRes.UploadId
 
-	// Upload Part 1 (5MB)
-	partSize := 5 * 1024 * 1024
-	part1Data := make([]byte, partSize)
-	rand.Read(part1Data)
+	part1Data := make([]byte, 5*1024*1024)
+	part2Data := make([]byte, 1*1024*1024)
+	_, _ = rand.Read(part1Data)
+	_, _ = rand.Read(part2Data)
 
-	part1Res, err := client.UploadPart(ctx, &s3.UploadPartInput{
-		Bucket:     aws.String(bucket),
-		Key:        aws.String(key),
-		UploadId:   aws.String(uploadID),
-		PartNumber: aws.Int32(1),
-		Body:       bytes.NewReader(part1Data),
-	})
-	if err != nil {
-		t.Fatalf("UploadPart 1 failed: %v", err)
+	partsData := [][]byte{part1Data, part2Data}
+	completedParts := make([]types.CompletedPart, len(partsData))
+	errs := make([]error, len(partsData))
+
+	var wg sync.WaitGroup
+	for i, data := range partsData {
+		wg.Add(1)
+		go func(idx int, chunk []byte) {
+			defer wg.Done()
+			partNum := int32(idx + 1)
+			res, uploadErr := client.UploadPart(ctx, &s3.UploadPartInput{
+				Bucket:     aws.String(bucket),
+				Key:        aws.String(key),
+				UploadId:   aws.String(uploadID),
+				PartNumber: aws.Int32(partNum),
+				Body:       bytes.NewReader(chunk),
+			})
+			if uploadErr != nil {
+				errs[idx] = uploadErr
+				return
+			}
+			completedParts[idx] = types.CompletedPart{
+				PartNumber: aws.Int32(partNum),
+				ETag:       res.ETag,
+			}
+		}(i, data)
+	}
+	wg.Wait()
+
+	for i, uploadErr := range errs {
+		if uploadErr != nil {
+			t.Fatalf("UploadPart %d failed: %v", i+1, uploadErr)
+		}
 	}
 
-	// Complete Multipart Upload
 	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket:   aws.String(bucket),
 		Key:      aws.String(key),
 		UploadId: aws.String(uploadID),
 		MultipartUpload: &types.CompletedMultipartUpload{
-			Parts: []types.CompletedPart{
-				{
-					PartNumber: aws.Int32(1),
-					ETag:       part1Res.ETag,
-				},
-			},
+			Parts: completedParts,
 		},
 	})
 	if err != nil {
 		t.Fatalf("CompleteMultipartUpload failed: %v", err)
 	}
+
+	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		t.Fatalf("GetObject after multipart failed: %v", err)
+	}
+	defer getRes.Body.Close()
+
+	gotData, err := io.ReadAll(getRes.Body)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+
+	expectedData := append(part1Data, part2Data...)
+	if !bytes.Equal(gotData, expectedData) {
+		t.Fatalf("assembled multipart body mismatch: got %d bytes, want %d bytes", len(gotData), len(expectedData))
+	}
 }
 
+func TestInvalidSigV4Rejected(t *testing.T) {
+	ts, _ := setupTestServer(t)
+
+	cfg, err := config.LoadDefaultConfig(context.TODO(),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-access-key", "wrong-secret", "")),
+		config.WithRegion("us-east-1"),
+	)
+	if err != nil {
+		t.Fatalf("LoadDefaultConfig failed: %v", err)
+	}
+	badClient := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(ts.URL)
+		o.UsePathStyle = true
+	})
+
+	_, err = badClient.HeadBucket(context.Background(), &s3.HeadBucketInput{
+		Bucket: aws.String("test-bucket"),
+	})
+	if err == nil {
+		t.Fatalf("expected HeadBucket with invalid signature to fail")
+	}
+
+	var respErr *smithyhttp.ResponseError
+	if !errors.As(err, &respErr) || respErr.HTTPStatusCode() != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden, got: %v", err)
+	}
+}
