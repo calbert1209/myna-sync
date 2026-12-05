@@ -34,8 +34,6 @@ function createTestSettings(
       forcePathStyle: false,
       remotePrefix: "",
       useAccurateMTime: false,
-      reverseProxyNoSignUrl: "",
-      generateFolderObject: false,
       bypassCorsLocally: true,
     },
     password: "",

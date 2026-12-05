@@ -39,8 +39,6 @@ function createBaseS3Config(overrides?: Partial<S3Config>): S3Config {
     forcePathStyle: false,
     remotePrefix: "vault-prefix/",
     useAccurateMTime: true,
-    reverseProxyNoSignUrl: "",
-    generateFolderObject: false,
     bypassCorsLocally: true,
     ...overrides,
   };
@@ -153,8 +151,6 @@ describe("settings S3 provider presets", () => {
       partsConcurrency: 15,
       remotePrefix: "notes/",
       useAccurateMTime: true,
-      reverseProxyNoSignUrl: "proxy.example.com",
-      generateFolderObject: true,
       bypassCorsLocally: false,
     });
 
@@ -173,8 +169,6 @@ describe("settings S3 provider presets", () => {
     assert.equal(withR2.partsConcurrency, 15);
     assert.equal(withR2.remotePrefix, "notes/");
     assert.equal(withR2.useAccurateMTime, true);
-    assert.equal(withR2.reverseProxyNoSignUrl, "proxy.example.com");
-    assert.equal(withR2.generateFolderObject, true);
     assert.equal(withR2.bypassCorsLocally, false);
 
     // Simulate user manually overriding fields after applying a preset

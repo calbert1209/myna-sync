@@ -120,17 +120,6 @@ const isInsideObsFolder = (x: string, configDir: string) => {
   return x === configDir || x.startsWith(`${configDir}/`);
 };
 
-const isBookmarksFile = (x: string, configDir: string) => {
-  if (!configDir.startsWith(".")) {
-    throw Error(`configDir should starts with . but we get ${configDir}`);
-  }
-  return (
-    x === configDir ||
-    x === `${configDir}/` ||
-    x === `${configDir}/bookmarks.json`
-  );
-};
-
 interface IsSkipResult {
   enableAllowMode: boolean;
   isExplictlyAllowed: boolean;
@@ -140,8 +129,6 @@ interface IsSkipResult {
 
 export const checkIsSkipItemOrNotByName = (
   key: string,
-  syncConfigDir: boolean,
-  syncBookmarks: boolean,
   syncUnderscoreItems: boolean,
   configDir: string,
   ignorePaths: string[],
@@ -194,36 +181,10 @@ export const checkIsSkipItemOrNotByName = (
     }
   }
 
-  // sync config, not sync bookmarks: sync config and **force syncing bookmarks as well**
-  // not sync config, sync bookmarks: sync bookmars, not other config
-  // not sync config, not sync bookmarks: not sync config
+  // Config dir and bookmarks are always skipped.
   if (finalIsIgnored === undefined) {
-    if (syncConfigDir) {
-      if (isInsideObsFolder(key, configDir)) {
-        // force sync everything
-        finalIsIgnored = false;
-      } else {
-        // not config files, do not judge now, do nothing
-      }
-    } else if (syncBookmarks) {
-      // not sync config, sync bookmarks
-      if (isBookmarksFile(key, configDir)) {
-        // sync everything of bookmarks
-        finalIsIgnored = false;
-      } else if (isInsideObsFolder(key, configDir)) {
-        // not sync any other thing in config
-        finalIsIgnored = true;
-      } else {
-        // not config files, do not judge now, do nothing
-      }
-    } else {
-      // not sync config, and not sync bookmarks
-      if (isInsideObsFolder(key, configDir)) {
-        // not sync any thing in config
-        finalIsIgnored = true;
-      } else {
-        // not config files, do not judge now, do nothing
-      }
+    if (isInsideObsFolder(key, configDir)) {
+      finalIsIgnored = true;
     }
   }
 
@@ -352,8 +313,6 @@ const ensembleMixedEnties = async (
   prevSyncEntityList: Entity[],
   remoteEntityList: Entity[],
 
-  syncConfigDir: boolean,
-  syncBookmarks: boolean,
   configDir: string,
   syncUnderscoreItems: boolean,
   ignorePaths: string[],
@@ -384,8 +343,6 @@ const ensembleMixedEnties = async (
 
     const skipOrNot = checkIsSkipItemOrNotByName(
       key,
-      syncConfigDir,
-      syncBookmarks,
       syncUnderscoreItems,
       configDir,
       ignorePaths,
@@ -423,8 +380,6 @@ const ensembleMixedEnties = async (
       if (!(key in skipOrNotResults)) {
         const skipOrNot = checkIsSkipItemOrNotByName(
           key,
-          syncConfigDir,
-          syncBookmarks,
           syncUnderscoreItems,
           configDir,
           ignorePaths,
@@ -460,8 +415,6 @@ const ensembleMixedEnties = async (
     if (!(key in skipOrNotResults)) {
       const skipOrNot = checkIsSkipItemOrNotByName(
         key,
-        syncConfigDir,
-        syncBookmarks,
         syncUnderscoreItems,
         configDir,
         ignorePaths,
@@ -1158,8 +1111,6 @@ const getSyncPlanInplace = async (
       service: settings.serviceType,
       concurrency: settings.concurrency,
       hasPassword: settings.password !== "",
-      syncConfigDir: settings.syncConfigDir,
-      syncBookmarks: settings.syncBookmarks,
       syncUnderscoreItems: settings.syncUnderscoreItems,
       skipSizeLargerThan: settings.skipSizeLargerThan,
       protectModifyPercentage: settings.protectModifyPercentage,
@@ -1766,8 +1717,6 @@ export async function syncer(
       localEntityList,
       prevSyncEntityList,
       remoteEntityList,
-      settings.syncConfigDir ?? false,
-      settings.syncBookmarks ?? false,
       configDir,
       settings.syncUnderscoreItems ?? false,
       settings.ignorePaths ?? [],

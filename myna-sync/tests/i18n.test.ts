@@ -47,6 +47,16 @@ const FORBIDDEN_STRIPPED_KEYS = [
   "protocol_saveqr",
   "protocol_dropbox_connecting",
   "protocol_onedrive_connecting",
+  "statusbar_sync_source_auto_sync_on_save",
+  "modal_syncconfig_attn",
+  "modal_syncconfig_secondconfirm",
+  "modal_syncconfig_notice",
+  "settings_synconsave",
+  "settings_s3_reverse_proxy_no_sign_url",
+  "settings_s3_generatefolderobject",
+  "settings_configdir",
+  "settings_bookmarks",
+  "settings_obfuscatesettingfile",
 ] as const;
 
 function loadLocaleJson(

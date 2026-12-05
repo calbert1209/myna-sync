@@ -47,6 +47,15 @@ const FORBIDDEN_BACKEND_AND_PRO_KEYS = [
   "koofr",
   "azureblobstorage",
   "pro",
+  "syncOnSaveAfterMilliseconds",
+  "syncConfigDir",
+  "syncBookmarks",
+  "obfuscateSettingFile",
+] as const;
+
+const FORBIDDEN_S3_KEYS = [
+  "reverseProxyNoSignUrl",
+  "generateFolderObject",
 ] as const;
 
 describe("DEFAULT_SETTINGS tests", () => {
@@ -89,7 +98,7 @@ describe("DEFAULT_SETTINGS tests", () => {
     assert.equal(DEFAULT_SETTINGS.encryptionMethod, "openssl-base64");
   });
 
-  it("should not contain any non-S3 or pro/ config keys", () => {
+  it("should not contain any non-S3, pro/, or removed settings keys", () => {
     for (const key of FORBIDDEN_BACKEND_AND_PRO_KEYS) {
       assert.equal(
         Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key),
@@ -97,5 +106,13 @@ describe("DEFAULT_SETTINGS tests", () => {
         `DEFAULT_SETTINGS should not contain key "${key}"`
       );
     }
+    for (const key of FORBIDDEN_S3_KEYS) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS.s3, key),
+        false,
+        `DEFAULT_SETTINGS.s3 should not contain key "${key}"`
+      );
+    }
+    assert.equal(DEFAULT_SETTINGS.s3.remotePrefix, "");
   });
 });

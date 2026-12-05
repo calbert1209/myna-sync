@@ -3,13 +3,10 @@ import { FakeFs } from "./fsAll";
 
 import { TFile, TFolder, type Vault } from "obsidian";
 import { mkdirpInVault, statFix, unixTimeToStr } from "./misc";
-import { listFilesInObsFolder } from "./obsFolderLister";
 import type { Profiler } from "./profiler";
 
 export class FakeFsLocal extends FakeFs {
   vault: Vault;
-  syncConfigDir: boolean;
-  syncBookmarks: boolean;
   configDir: string;
   pluginID: string;
   profiler: Profiler | undefined;
@@ -17,8 +14,6 @@ export class FakeFsLocal extends FakeFs {
   kind: "local";
   constructor(
     vault: Vault,
-    syncConfigDir: boolean,
-    syncBookmarks: boolean,
     configDir: string,
     pluginID: string,
     profiler: Profiler | undefined,
@@ -27,8 +22,6 @@ export class FakeFsLocal extends FakeFs {
     super();
 
     this.vault = vault;
-    this.syncConfigDir = syncConfigDir;
-    this.syncBookmarks = syncBookmarks;
     this.configDir = configDir;
     this.pluginID = pluginID;
     this.profiler = profiler;
@@ -98,22 +91,6 @@ export class FakeFsLocal extends FakeFs {
     }
 
     this.profiler?.insert("finish transforming walk for local");
-
-    if (this.syncConfigDir || this.syncBookmarks) {
-      this.profiler?.insert("into syncConfigDir or syncBookmarks");
-      const bookmarksOnly = !this.syncConfigDir;
-      const syncFiles = await listFilesInObsFolder(
-        this.configDir,
-        this.vault,
-        this.pluginID,
-        bookmarksOnly
-      );
-      // console.debug(`syncFiles in obs: ${JSON.stringify(syncFiles, null, 2)}`);
-      for (const f of syncFiles) {
-        local.push(f);
-      }
-      this.profiler?.insert("finish syncConfigDir");
-    }
 
     this.profiler?.insert("finish walk for local");
     this.profiler?.removeIndent();

@@ -1,10 +1,8 @@
 // biome-ignore lint/suspicious/noShadowRestrictedNames: <explanation>
 import AggregateError from "aggregate-error";
 import cloneDeep from "lodash/cloneDeep";
-import throttle from "lodash/throttle";
 import { FileText, RefreshCcw, RotateCcw, createElement } from "lucide";
 import {
-  Events,
   FileSystemAdapter,
   Notice,
   Platform,
@@ -52,11 +50,8 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   // vaultRandomID: "", // deprecated
   autoRunEveryMilliseconds: -1,
   initRunAfterMilliseconds: -1,
-  syncOnSaveAfterMilliseconds: -1,
   agreeToUploadExtraMetadata: true,
   concurrency: 5,
-  syncConfigDir: false,
-  syncBookmarks: false,
   syncUnderscoreItems: false,
   lang: "auto",
   logToDB: false,
@@ -70,7 +65,6 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   howToCleanEmptyFolder: "clean_both",
   protectModifyPercentage: 50,
   syncDirection: "bidirectional",
-  obfuscateSettingFile: true,
   enableMobileStatusBar: false,
   encryptionMethod: "openssl-base64",
   profiler: DEFAULT_PROFILER_CONFIG,
@@ -118,8 +112,6 @@ const getStatusBarShortMsgFromSyncSource = (
       return t("statusbar_sync_source_auto");
     case "auto_once_init":
       return t("statusbar_sync_source_auto_once_init");
-    case "auto_sync_on_save":
-      return t("statusbar_sync_source_auto_sync_on_save");
     default:
       throw Error(`no translate for ${s}`);
   }
@@ -129,17 +121,14 @@ export class MynaSyncPlugin extends Plugin {
   settings!: MynaSyncPluginSettings;
   db!: InternalDBs;
   isSyncing!: boolean;
-  hasPendingSyncOnSave!: boolean;
   statusBarElement!: HTMLSpanElement;
   currLogLevel!: string;
   currSyncMsg?: string;
   syncRibbon?: HTMLElement;
   autoRunIntervalID?: number;
-  syncOnSaveIntervalID?: number;
   i18n!: I18n;
   vaultRandomID!: string;
   debugServerTemp?: string;
-  syncEvent?: Events;
   appContainerObserver?: MutationObserver;
 
   async syncRun(triggerSource: SyncTriggerSourceType = "manual") {
@@ -153,8 +142,6 @@ export class MynaSyncPlugin extends Plugin {
     }
     const fsLocal = new FakeFsLocal(
       this.app.vault,
-      this.settings.syncConfigDir ?? false,
-      this.settings.syncBookmarks ?? false,
       this.app.vault.configDir,
       this.manifest.id,
       profiler,
@@ -420,8 +407,6 @@ export class MynaSyncPlugin extends Plugin {
 
     fsEncrypt.closeResources();
     (profiler as Profiler | undefined)?.clear();
-
-    this.syncEvent?.trigger("SYNC_DONE");
   }
 
   async onload() {
@@ -435,9 +420,6 @@ export class MynaSyncPlugin extends Plugin {
 
     this.currSyncMsg = "";
     this.isSyncing = false;
-    this.hasPendingSyncOnSave = false;
-
-    this.syncEvent = new Events();
 
     await this.loadSettings();
 
@@ -617,7 +599,6 @@ export class MynaSyncPlugin extends Plugin {
     } else {
       this.enableAutoSyncIfSet();
       this.enableInitSyncIfSet();
-      this.toggleSyncOnSaveIfSet();
     }
 
     // record current plugin version
@@ -646,10 +627,6 @@ export class MynaSyncPlugin extends Plugin {
 
     this.settings.serviceType = "s3";
 
-    if (this.settings.syncBookmarks === undefined) {
-      this.settings.syncBookmarks = false;
-    }
-
     if (this.settings.s3 === undefined) {
       this.settings.s3 = cloneDeep(DEFAULT_S3_CONFIG);
     }
@@ -666,9 +643,6 @@ export class MynaSyncPlugin extends Plugin {
       // it causes money, so disable it by default
       this.settings.s3.useAccurateMTime = false;
     }
-    if (this.settings.s3.generateFolderObject === undefined) {
-      this.settings.s3.generateFolderObject = false;
-    }
     if (this.settings.ignorePaths === undefined) {
       this.settings.ignorePaths = [];
     }
@@ -677,9 +651,6 @@ export class MynaSyncPlugin extends Plugin {
     }
     if (this.settings.enableStatusBarInfo === undefined) {
       this.settings.enableStatusBarInfo = true;
-    }
-    if (this.settings.syncOnSaveAfterMilliseconds === undefined) {
-      this.settings.syncOnSaveAfterMilliseconds = -1;
     }
     if (this.settings.deleteToWhere === undefined) {
       this.settings.deleteToWhere = "system";
@@ -704,10 +675,6 @@ export class MynaSyncPlugin extends Plugin {
     }
     if (this.settings.syncDirection === undefined) {
       this.settings.syncDirection = "bidirectional";
-    }
-
-    if (this.settings.obfuscateSettingFile === undefined) {
-      this.settings.obfuscateSettingFile = true;
     }
 
     if (this.settings.enableMobileStatusBar === undefined) {
@@ -738,11 +705,7 @@ export class MynaSyncPlugin extends Plugin {
   }
 
   async saveSettings() {
-    if (this.settings.obfuscateSettingFile) {
-      await this.saveData(normalConfigToMessy(this.settings));
-    } else {
-      await this.saveData(this.settings);
-    }
+    await this.saveData(normalConfigToMessy(this.settings));
   }
 
   /**
@@ -837,95 +800,6 @@ export class MynaSyncPlugin extends Plugin {
     }
   }
 
-  async _checkCurrFileModified(caller: "SYNC" | "FILE_CHANGES") {
-    console.debug(`inside checkCurrFileModified`);
-    const currentFile = this.app.workspace.getActiveFile();
-
-    if (currentFile) {
-      console.debug(`we have currentFile=${currentFile.path}`);
-      // get the last modified time of the current file
-      // if it has modified after lastSuccessSync
-      // then schedule a run for syncOnSaveAfterMilliseconds after it was modified
-      const lastModified = currentFile.stat.mtime;
-      const lastSuccessSyncMillis = await getLastSuccessSyncTimeByVault(
-        this.db,
-        this.vaultRandomID
-      );
-
-      console.debug(
-        `lastModified=${lastModified}, lastSuccessSyncMillis=${lastSuccessSyncMillis}`
-      );
-
-      if (
-        caller === "SYNC" ||
-        (caller === "FILE_CHANGES" &&
-          lastModified > (lastSuccessSyncMillis ?? 1))
-      ) {
-        console.debug(
-          `so lastModified > lastSuccessSyncMillis or it's called while syncing before`
-        );
-        console.debug(
-          `caller=${caller}, isSyncing=${this.isSyncing}, hasPendingSyncOnSave=${this.hasPendingSyncOnSave}`
-        );
-        if (this.isSyncing) {
-          this.hasPendingSyncOnSave = true;
-          // wait for next event
-          return;
-        } else {
-          if (this.hasPendingSyncOnSave || caller === "FILE_CHANGES") {
-            this.hasPendingSyncOnSave = false;
-            await this.syncRun("auto_sync_on_save");
-          }
-          return;
-        }
-      }
-    } else {
-      console.debug(`no currentFile here`);
-    }
-  }
-
-  _syncOnSaveEvent1 = () => {
-    this._checkCurrFileModified("SYNC");
-  };
-
-  _syncOnSaveEvent2 = throttle(
-    async () => {
-      await this._checkCurrFileModified("FILE_CHANGES");
-    },
-    1000 * 3,
-    {
-      leading: false,
-      trailing: true,
-    }
-  );
-
-  toggleSyncOnSaveIfSet() {
-    if (
-      this.settings.syncOnSaveAfterMilliseconds !== undefined &&
-      this.settings.syncOnSaveAfterMilliseconds !== null &&
-      this.settings.syncOnSaveAfterMilliseconds > 0
-    ) {
-      this.app.workspace.onLayoutReady(() => {
-        // listen to sync done
-        this.registerEvent(
-          this.syncEvent?.on("SYNC_DONE", this._syncOnSaveEvent1)!
-        );
-
-        // listen to current file save changes
-        this.registerEvent(this.app.vault.on("modify", this._syncOnSaveEvent2));
-        this.registerEvent(this.app.vault.on("create", this._syncOnSaveEvent2));
-        this.registerEvent(this.app.vault.on("delete", this._syncOnSaveEvent2));
-        this.registerEvent(this.app.vault.on("rename", this._syncOnSaveEvent2));
-      });
-    } else {
-      this.syncEvent?.off("SYNC_DONE", this._syncOnSaveEvent1);
-      this.app.vault.off("modify", this._syncOnSaveEvent2);
-      this.app.vault.off("create", this._syncOnSaveEvent2);
-      this.app.vault.off("delete", this._syncOnSaveEvent2);
-      this.app.vault.off("rename", this._syncOnSaveEvent2);
-    }
-  }
-
   enableMobileStatusBarIfSet() {
     this.app.workspace.onLayoutReady(() => {
       if (Platform.isMobile && this.settings.enableMobileStatusBar) {
@@ -954,8 +828,6 @@ export class MynaSyncPlugin extends Plugin {
                 const filePath = file.path;
                 const fsLocal = new FakeFsLocal(
                   this.app.vault,
-                  this.settings.syncConfigDir ?? false,
-                  this.settings.syncBookmarks ?? false,
                   this.app.vault.configDir,
                   this.manifest.id,
                   undefined,

@@ -48,7 +48,6 @@ export interface MynaSyncPluginLike extends Plugin {
   appContainerObserver?: MutationObserver;
   saveSettings(): Promise<void>;
   syncRun(triggerSource?: SyncTriggerSourceType): Promise<void>;
-  toggleSyncOnSaveIfSet(): void;
   updateLastSyncMsg(
     s: SyncTriggerSourceType | undefined,
     syncStatus: "not_syncing" | "syncing",
@@ -250,59 +249,6 @@ class ChangeS3RemotePrefixModal extends Modal {
           });
         });
     }
-  }
-
-  onClose() {
-    const { contentEl } = this;
-    contentEl.empty();
-  }
-}
-
-class SyncConfigDirModal extends Modal {
-  plugin: MynaSyncPluginLike;
-  saveDropdownFunc: () => void;
-  constructor(
-    app: App,
-    plugin: MynaSyncPluginLike,
-    saveDropdownFunc: () => void
-  ) {
-    super(app);
-    this.plugin = plugin;
-    this.saveDropdownFunc = saveDropdownFunc;
-  }
-
-  async onOpen() {
-    const { contentEl } = this;
-
-    const t = (x: TransItemType, vars?: Record<string, string>) => {
-      return this.plugin.i18n.t(x, vars);
-    };
-
-    t("modal_syncconfig_attn")
-      .split("\n")
-      .forEach((val) => {
-        contentEl.createEl("p", {
-          text: val,
-        });
-      });
-
-    new Setting(contentEl)
-      .addButton((button) => {
-        button.setButtonText(t("modal_syncconfig_secondconfirm"));
-        button.onClick(async () => {
-          this.plugin.settings.syncConfigDir = true;
-          await this.plugin.saveSettings();
-          this.saveDropdownFunc();
-          new Notice(t("modal_syncconfig_notice"));
-          this.close();
-        });
-      })
-      .addButton((button) => {
-        button.setButtonText(t("goback"));
-        button.onClick(() => {
-          this.close();
-        });
-      });
   }
 
   onClose() {
@@ -617,51 +563,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(s3Div)
-      .setName(t("settings_s3_reverse_proxy_no_sign_url"))
-      .setDesc(t("settings_s3_reverse_proxy_no_sign_url_desc"))
-      .addText((text) =>
-        text
-          .setPlaceholder("")
-          .setValue(this.plugin.settings.s3.reverseProxyNoSignUrl ?? "")
-          .onChange(async (value) => {
-            this.plugin.settings.s3.reverseProxyNoSignUrl = value.trim();
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_generatefolderobject"))
-      .setDesc(t("settings_s3_generatefolderobject_desc"))
-      .addDropdown((dropdown) => {
-        dropdown
-          .addOption(
-            "notgenerate",
-            t("settings_s3_generatefolderobject_notgenerate")
-          )
-          .addOption(
-            "generate",
-            t("settings_s3_generatefolderobject_generate")
-          );
-
-        dropdown
-          .setValue(
-            `${
-              this.plugin.settings.s3.generateFolderObject
-                ? "generate"
-                : "notgenerate"
-            }`
-          )
-          .onChange(async (val) => {
-            if (val === "generate") {
-              this.plugin.settings.s3.generateFolderObject = true;
-            } else {
-              this.plugin.settings.s3.generateFolderObject = false;
-            }
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(s3Div)
       .setName(t("settings_checkonnectivity"))
       .setDesc(t("settings_checkonnectivity_desc"))
       .addButton(async (button) => {
@@ -775,27 +676,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             const realVal = Number.parseInt(val);
             this.plugin.settings.initRunAfterMilliseconds = realVal;
             await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(basicDiv)
-      .setName(t("settings_synconsave"))
-      .setDesc(t("settings_synconsave_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("-1", t("settings_synconsave_disable"));
-        dropdown.addOption("1000", t("settings_synconsave_enable"));
-        // for backward compatibility, we need to use a number representing seconds
-        let syncOnSaveEnabled = false;
-        if ((this.plugin.settings.syncOnSaveAfterMilliseconds ?? -1) > 0) {
-          syncOnSaveEnabled = true;
-        }
-        dropdown
-          .setValue(`${syncOnSaveEnabled ? "1000" : "-1"}`)
-          .onChange(async (val: string) => {
-            this.plugin.settings.syncOnSaveAfterMilliseconds =
-              Number.parseInt(val);
-            await this.plugin.saveSettings();
-            this.plugin.toggleSyncOnSaveIfSet();
           });
       });
 
@@ -936,60 +816,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           )
           .onChange(async (val) => {
             this.plugin.settings.syncUnderscoreItems = val === "enable";
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(advDiv)
-      .setName(t("settings_configdir"))
-      .setDesc(
-        t("settings_configdir_desc", {
-          configDir: this.app.vault.configDir,
-        })
-      )
-      .addDropdown((dropdown) => {
-        dropdown.addOption("disable", t("disable"));
-        dropdown.addOption("enable", t("enable"));
-
-        const bridge = {
-          secondConfirm: false,
-        };
-        dropdown
-          .setValue(
-            `${this.plugin.settings.syncConfigDir ? "enable" : "disable"}`
-          )
-          .onChange(async (val) => {
-            if (val === "enable" && !bridge.secondConfirm) {
-              dropdown.setValue("disable");
-              new SyncConfigDirModal(this.app, this.plugin, () => {
-                bridge.secondConfirm = true;
-                dropdown.setValue("enable");
-              }).open();
-            } else {
-              bridge.secondConfirm = false;
-              this.plugin.settings.syncConfigDir = false;
-              await this.plugin.saveSettings();
-            }
-          });
-      });
-
-    new Setting(advDiv)
-      .setName(t("settings_bookmarks"))
-      .setDesc(
-        t("settings_bookmarks_desc", {
-          configDir: this.app.vault.configDir,
-        })
-      )
-      .addDropdown((dropdown) => {
-        dropdown.addOption("disable", t("disable"));
-        dropdown.addOption("enable", t("enable"));
-
-        dropdown
-          .setValue(
-            `${this.plugin.settings.syncBookmarks ? "enable" : "disable"}`
-          )
-          .onChange(async (val) => {
-            this.plugin.settings.syncBookmarks = val === "enable";
             await this.plugin.saveSettings();
           });
       });
@@ -1198,30 +1024,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           console.info(c);
           new Notice(t("settings_outputsettingsconsole_notice"));
         });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_obfuscatesettingfile"))
-      .setDesc(t("settings_obfuscatesettingfile_desc"))
-      .addDropdown(async (dropdown) => {
-        dropdown
-          .addOption("enable", t("enable"))
-          .addOption("disable", t("disable"));
-
-        dropdown
-          .setValue(
-            `${
-              this.plugin.settings.obfuscateSettingFile ? "enable" : "disable"
-            }`
-          )
-          .onChange(async (val) => {
-            if (val === "enable") {
-              this.plugin.settings.obfuscateSettingFile = true;
-            } else {
-              this.plugin.settings.obfuscateSettingFile = false;
-            }
-            await this.plugin.saveSettings();
-          });
       });
 
     new Setting(debugDiv)

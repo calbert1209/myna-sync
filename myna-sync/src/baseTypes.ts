@@ -23,9 +23,6 @@ export interface S3Config {
   remotePrefix?: string;
 
   useAccurateMTime?: boolean;
-  reverseProxyNoSignUrl?: string;
-
-  generateFolderObject?: boolean;
 
   preset?: S3PresetType;
 
@@ -58,11 +55,8 @@ export interface MynaSyncPluginSettings {
   currLogLevel?: string;
   autoRunEveryMilliseconds?: number;
   initRunAfterMilliseconds?: number;
-  syncOnSaveAfterMilliseconds?: number;
 
   concurrency?: number;
-  syncConfigDir?: boolean;
-  syncBookmarks?: boolean;
   syncUnderscoreItems?: boolean;
   lang?: LangTypeAndAuto;
   agreeToUseSyncV3?: boolean;
@@ -75,8 +69,6 @@ export interface MynaSyncPluginSettings {
 
   protectModifyPercentage?: number;
   syncDirection?: SyncDirectionType;
-
-  obfuscateSettingFile?: boolean;
 
   enableMobileStatusBar?: boolean;
 
@@ -228,5 +220,4 @@ export type SyncTriggerSourceType =
   | "manual"
   | "dry"
   | "auto"
-  | "auto_once_init"
-  | "auto_sync_on_save";
+  | "auto_once_init";
