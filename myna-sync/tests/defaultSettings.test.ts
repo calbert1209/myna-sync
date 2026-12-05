@@ -51,6 +51,7 @@ const FORBIDDEN_BACKEND_AND_PRO_KEYS = [
   "syncConfigDir",
   "syncBookmarks",
   "obfuscateSettingFile",
+  "agreeToUseSyncV3",
 ] as const;
 
 const FORBIDDEN_S3_KEYS = [

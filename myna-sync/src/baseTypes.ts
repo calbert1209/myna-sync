@@ -59,7 +59,6 @@ export interface MynaSyncPluginSettings {
   concurrency?: number;
   syncUnderscoreItems?: boolean;
   lang?: LangTypeAndAuto;
-  agreeToUseSyncV3?: boolean;
   skipSizeLargerThan?: number;
   ignorePaths?: string[];
   onlyAllowPaths?: string[];

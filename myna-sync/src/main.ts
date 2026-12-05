@@ -40,7 +40,6 @@ import { changeMobileStatusBar } from "./misc";
 import { DEFAULT_PROFILER_CONFIG, Profiler } from "./profiler";
 import { MynaSyncSettingTab } from "./settings";
 import { syncer } from "./sync";
-import { SyncAlgoV3Modal } from "./syncAlgoV3Notice";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   s3: DEFAULT_S3_CONFIG,
@@ -60,7 +59,6 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   onlyAllowPaths: [],
   enableStatusBarInfo: true,
   deleteToWhere: "system",
-  agreeToUseSyncV3: false,
   conflictAction: "keep_newer",
   howToCleanEmptyFolder: "clean_both",
   protectModifyPercentage: 50,
@@ -593,13 +591,8 @@ export class MynaSyncPlugin extends Plugin {
 
     this.enableCheckingFileStat();
 
-    if (!this.settings.agreeToUseSyncV3) {
-      const syncAlgoV3Modal = new SyncAlgoV3Modal(this.app, this);
-      syncAlgoV3Modal.open();
-    } else {
-      this.enableAutoSyncIfSet();
-      this.enableInitSyncIfSet();
-    }
+    this.enableAutoSyncIfSet();
+    this.enableInitSyncIfSet();
 
     // record current plugin version
     await upsertPluginVersionByVault(
@@ -661,9 +654,6 @@ export class MynaSyncPlugin extends Plugin {
       this.settings.s3.bypassCorsLocally = true; // deprecated as of 20240113
     }
 
-    if (this.settings.agreeToUseSyncV3 === undefined) {
-      this.settings.agreeToUseSyncV3 = false;
-    }
     if (this.settings.conflictAction === undefined) {
       this.settings.conflictAction = "keep_newer";
     }
@@ -840,11 +830,6 @@ export class MynaSyncPlugin extends Plugin {
         })
       );
     });
-  }
-
-  async saveAgreeToUseNewSyncAlgorithm() {
-    this.settings.agreeToUseSyncV3 = true;
-    await this.saveSettings();
   }
 
   setCurrSyncMsg(

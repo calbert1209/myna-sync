@@ -215,11 +215,5 @@
   "settings_resetcache_desc": "（出于调试原因）重设本地缓存和数据库。您需要在重设之后重新载入此插件。本重设不会删除 s3，密码……等设定。",
   "settings_resetcache_button": "重设",
   "settings_resetcache_notice": "本地同步缓存和数据库已被删除。请手动重新载入此插件。",
-  "syncalgov3_title": "Myna Sync 同步算法说明",
-  "syncalgov3_texts": "欢迎使用 Myna Sync！\n本插件采用 v3 同步算法：\n<ul><li>更稳健的删除同步</li><li>冲突处理</li><li>避免上传额外元数据文件</li><li>修改与删除保护</li><li>备份模式</li><li>以及 OpenSSL 客户端加密</li></ul>\n如果您同意使用此同步算法，请阅读并勾选下方两个复选框，然后点击“同意”按钮即可开始使用插件！\n如果您不同意，请点击“不同意”按钮，插件将自动停止运行（unload）。",
-  "syncalgov3_checkbox_manual_backup": "我将会首先手动备份我的库（Vault）。",
-  "syncalgov3_checkbox_requiremultidevupdate": "我理解，我需要在所有设备上都更新此插件使之正常运行。",
-  "syncalgov3_button_agree": "同意",
-  "syncalgov3_button_disagree": "不同意",
   "menu_check_file_stat": "查看文件属性"
 }

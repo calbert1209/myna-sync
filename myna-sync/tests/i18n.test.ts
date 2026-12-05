@@ -32,7 +32,6 @@ const REQUIRED_CORE_KEYS = [
   "settings_s3_secretaccesskey",
   "settings_s3_bucketname",
   "settings_remoteprefix_s3",
-  "syncalgov3_title",
 ] as const;
 
 const FORBIDDEN_STRIPPED_KEYS = [
@@ -57,6 +56,12 @@ const FORBIDDEN_STRIPPED_KEYS = [
   "settings_configdir",
   "settings_bookmarks",
   "settings_obfuscatesettingfile",
+  "syncalgov3_title",
+  "syncalgov3_texts",
+  "syncalgov3_checkbox_manual_backup",
+  "syncalgov3_checkbox_requiremultidevupdate",
+  "syncalgov3_button_agree",
+  "syncalgov3_button_disagree",
 ] as const;
 
 function loadLocaleJson(
