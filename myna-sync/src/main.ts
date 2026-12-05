@@ -642,7 +642,7 @@ export class MynaSyncPlugin extends Plugin {
       this.settings.s3.partsConcurrency = 20;
     }
     if (this.settings.s3.forcePathStyle === undefined) {
-      this.settings.s3.forcePathStyle = false;
+      this.settings.s3.forcePathStyle = true;
     }
     if (this.settings.s3.remotePrefix === undefined) {
       this.settings.s3.remotePrefix = "";

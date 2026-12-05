@@ -381,14 +381,11 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       .setDesc(t("settings_s3_urlstyle_desc"))
       .addDropdown((dropdown) => {
         urlStyleDropdown = dropdown;
-        dropdown.addOption(
-          "virtualHostedStyle",
-          "Virtual Hosted-Style (default)"
-        );
-        dropdown.addOption("pathStyle", "Path-Style");
+        dropdown.addOption("pathStyle", "Path-Style (default)");
+        dropdown.addOption("virtualHostedStyle", "Virtual Hosted-Style");
         dropdown
           .setValue(
-            this.plugin.settings.s3.forcePathStyle
+            this.plugin.settings.s3.forcePathStyle ?? true
               ? "pathStyle"
               : "virtualHostedStyle"
           )

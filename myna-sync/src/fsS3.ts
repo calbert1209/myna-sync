@@ -170,7 +170,7 @@ export const DEFAULT_S3_CONFIG: S3Config = {
   s3BucketName: "",
   bypassCorsLocally: true,
   partsConcurrency: 20,
-  forcePathStyle: false,
+  forcePathStyle: true,
   remotePrefix: "",
   useAccurateMTime: false, // it causes money, disable by default
 };
