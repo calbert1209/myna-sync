@@ -1,0 +1,9 @@
+{
+  "id": "myna-sync",
+  "name": "Myna Sync",
+  "version": "0.1.0",
+  "minAppVersion": "0.13.21",
+  "description": "Obsidian synchronization plugin focused exclusively on S3-compatible object storage.",
+  "author": "",
+  "isDesktopOnly": false
+}

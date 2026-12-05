@@ -1,0 +1,43 @@
+/* set the styles */
+
+.password-second-confirm {
+  font-weight: bold;
+}
+
+.password-disclaimer {
+  font-weight: bold;
+}
+
+.settings-auth-related {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 18px;
+}
+
+.settings-percentage-custom-hide {
+  display: none;
+}
+
+.s3-disclaimer {
+  font-weight: bold;
+}
+
+.s3-hide {
+  display: none;
+}
+
+.ignorepaths-textarea {
+  font-family: monospace;
+}
+
+.onlyallowpaths-textarea {
+  font-family: monospace;
+}
+
+.logtohttpserver-warning {
+  color: red;
+  font-weight: bolder;
+}
+
+.setting-need-wrapping .setting-item-control {
+  display: grid;
+}
