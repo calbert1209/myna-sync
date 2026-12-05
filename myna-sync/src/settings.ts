@@ -230,7 +230,9 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       return this.plugin.i18n.t(x, vars);
     };
 
-    containerEl.createEl("h1", { text: "Myna Sync" });
+    containerEl.createEl("h1", {
+      text: "Sync your vault to S3 compatible storage",
+    });
 
     //////////////////////////////////////////////////
     // below for s3
