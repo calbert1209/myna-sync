@@ -70,7 +70,7 @@
   "modal_sizesconflict_desc": "您设置了跳过同步大于 {{thresholdMB}} MB（{{thresholdBytes}} bytes）的文件。\n但是以下文件的大小，在一端大于阈值，在另一端则小于阈值。\n为了避免意外的覆盖或删除，插件停止了运作，您需要手动处理至少一端的文件。",
   "modal_sizesconflict_copybutton": "点击以复制以下所有文件大小冲突信息",
   "modal_sizesconflict_copynotice": "所有的文件大小冲突信息，已被复制到剪贴板！",
-  "settings_basic": "基本设置",
+  "settings_basic": "同步与加密",
   "settings_password": "密码",
   "settings_password_desc": "选择或创建一个用于端到端加密密码的 Obsidian Secret（留空表示不加密）。data.json 中仅保存 Secret 引用 ID，密码本身由 Obsidian 的 SecretStorage 管理。修改密码后，请手动删除远端文件并重新同步以重新上传加密文件。",
   "settings_autorun": "自动运行",

@@ -41,3 +41,24 @@
 .setting-need-wrapping .setting-item-control {
   display: grid;
 }
+
+.myna-sync-collapsible-section {
+  margin-top: 18px;
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 12px;
+}
+
+.myna-sync-collapsible-summary {
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 8px;
+}
+
+.myna-sync-collapsible-summary h2 {
+  display: inline;
+  margin: 0;
+}
+
+.myna-sync-collapsible-content {
+  padding-top: 4px;
+}

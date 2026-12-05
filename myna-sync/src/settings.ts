@@ -22,23 +22,17 @@ import type {
 } from "./baseTypes";
 import { API_VER_ENSURE_REQURL_OK, VALID_REQURL } from "./baseTypesObs";
 import { resolveRuntimeSecrets } from "./configPersist";
-import {
-  exportVaultProfilerResultsToFiles,
-  exportVaultSyncPlansToFiles,
-} from "./debugMode";
 import { getClient } from "./fsGetter";
 import { simpleTransRemotePrefix } from "./fsS3";
 import type { I18n, TransItemType } from "./i18n";
 import {
   type InternalDBs,
   clearAllPrevSyncRecordByVault,
-  clearAllSyncPlanRecords,
   destroyDBs,
   upsertLastFailedSyncTimeByVault,
   upsertLastSuccessSyncTimeByVault,
 } from "./localdb";
 import { changeMobileStatusBar, stringToFragment } from "./misc";
-import { DEFAULT_PROFILER_CONFIG } from "./profiler";
 
 export interface MynaSyncPluginLike extends Plugin {
   settings: MynaSyncPluginSettings;
@@ -249,23 +243,8 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       });
     }
 
-    s3LongDescDiv.createEl("p", {
-      text: t("settings_s3_prod"),
-    });
-
-    const s3LinksUl = s3LongDescDiv.createEl("ul");
-
-    s3LinksUl.createEl("li").createEl("a", {
-      href: "https://docs.aws.amazon.com/general/latest/gr/s3.html",
-      text: t("settings_s3_prod1"),
-    });
-
-    s3LinksUl.createEl("li").createEl("a", {
-      href: "https://docs.aws.amazon.com/sdk-for-javascript/v3/developer-guide/getting-your-credentials.html",
-      text: t("settings_s3_prod2"),
-    });
-
     if (!VALID_REQURL) {
+      const s3LinksUl = s3LongDescDiv.createEl("ul");
       s3LinksUl.createEl("li").createEl("a", {
         href: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/enabling-cors-examples.html",
         text: t("settings_s3_prod3"),
@@ -387,98 +366,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           });
       });
 
-    if (VALID_REQURL && !requireApiVersion(API_VER_ENSURE_REQURL_OK)) {
-      new Setting(s3Div)
-        .setName(t("settings_s3_bypasscorslocally"))
-        .setDesc(t("settings_s3_bypasscorslocally_desc"))
-        .addDropdown((dropdown) => {
-          dropdown
-            .addOption("disable", t("disable"))
-            .addOption("enable", t("enable"));
-
-          dropdown
-            .setValue(
-              `${
-                this.plugin.settings.s3.bypassCorsLocally ? "enable" : "disable"
-              }`
-            )
-            .onChange(async (value) => {
-              if (value === "enable") {
-                this.plugin.settings.s3.bypassCorsLocally = true;
-              } else {
-                this.plugin.settings.s3.bypassCorsLocally = false;
-              }
-              await this.plugin.saveSettings();
-            });
-        });
-    }
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_parts"))
-      .setDesc(t("settings_s3_parts_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("1", "1");
-        dropdown.addOption("2", "2");
-        dropdown.addOption("3", "3");
-        dropdown.addOption("5", "5");
-        dropdown.addOption("10", "10");
-        dropdown.addOption("15", "15");
-        dropdown.addOption("20", "20 (default)");
-
-        dropdown
-          .setValue(`${this.plugin.settings.s3.partsConcurrency ?? 20}`)
-          .onChange(async (val) => {
-            const realVal = Number.parseInt(val);
-            this.plugin.settings.s3.partsConcurrency = realVal;
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_accuratemtime"))
-      .setDesc(t("settings_s3_accuratemtime_desc"))
-      .addDropdown((dropdown) => {
-        dropdown
-          .addOption("disable", t("disable"))
-          .addOption("enable", t("enable"));
-
-        dropdown
-          .setValue(
-            `${this.plugin.settings.s3.useAccurateMTime ? "enable" : "disable"}`
-          )
-          .onChange(async (val) => {
-            if (val === "enable") {
-              this.plugin.settings.s3.useAccurateMTime = true;
-            } else {
-              this.plugin.settings.s3.useAccurateMTime = false;
-            }
-            await this.plugin.saveSettings();
-          });
-      });
-
-    let newS3RemotePrefix = this.plugin.settings.s3.remotePrefix || "";
-    new Setting(s3Div)
-      .setName(t("settings_remoteprefix_s3"))
-      .setDesc(t("settings_remoteprefix_s3_desc"))
-      .addText((text) =>
-        text
-          .setPlaceholder("")
-          .setValue(newS3RemotePrefix)
-          .onChange((value) => {
-            newS3RemotePrefix = simpleTransRemotePrefix(value.trim());
-          })
-      )
-      .addButton((button) => {
-        button.setButtonText(t("confirm"));
-        button.onClick(() => {
-          new ChangeS3RemotePrefixModal(
-            this.app,
-            this.plugin,
-            simpleTransRemotePrefix(newS3RemotePrefix.trim())
-          ).open();
-        });
-      });
-
     new Setting(s3Div)
       .setName(t("settings_checkonnectivity"))
       .setDesc(t("settings_checkonnectivity_desc"))
@@ -513,12 +400,27 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
       });
 
+    const createCollapsibleSection = (
+      parent: HTMLElement,
+      title: string
+    ): HTMLElement => {
+      const details = parent.createEl("details", {
+        cls: "myna-sync-collapsible-section",
+      });
+      const summary = details.createEl("summary", {
+        cls: "myna-sync-collapsible-summary",
+      });
+      summary.createEl("h2", { text: title });
+      return details.createEl("div", {
+        cls: "myna-sync-collapsible-content",
+      });
+    };
+
     //////////////////////////////////////////////////
     // below for basic settings
     //////////////////////////////////////////////////
 
-    const basicDiv = containerEl.createEl("div");
-    basicDiv.createEl("h2", { text: t("settings_basic") });
+    const basicDiv = createCollapsibleSection(containerEl, t("settings_basic"));
 
     new Setting(basicDiv)
       .setName(t("settings_password"))
@@ -598,24 +500,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           });
       });
 
-    new Setting(basicDiv)
-      .setName(t("settings_skiplargefiles"))
-      .setDesc(t("settings_skiplargefiles_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("-1", t("settings_skiplargefiles_notset"));
-
-        const mbs = [1, 5, 10, 20, 50, 100, 200, 500, 1000];
-        for (const mb of mbs) {
-          dropdown.addOption(`${mb * 1000 * 1000}`, `${mb} MB`);
-        }
-        dropdown
-          .setValue(`${this.plugin.settings.skipSizeLargerThan ?? -1}`)
-          .onChange(async (val) => {
-            this.plugin.settings.skipSizeLargerThan = Number.parseInt(val);
-            await this.plugin.saveSettings();
-          });
-      });
-
     // custom status bar items is not supported on mobile
     if (!Platform.isMobileApp) {
       new Setting(basicDiv)
@@ -653,7 +537,123 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
     }
 
-    new Setting(basicDiv)
+    //////////////////////////////////////////////////
+    // below for advanced settings
+    //////////////////////////////////////////////////
+
+    const advDiv = createCollapsibleSection(containerEl, t("settings_adv"));
+
+    let newS3RemotePrefix = this.plugin.settings.s3.remotePrefix || "";
+    new Setting(advDiv)
+      .setName(t("settings_remoteprefix_s3"))
+      .setDesc(t("settings_remoteprefix_s3_desc"))
+      .addText((text) =>
+        text
+          .setPlaceholder("")
+          .setValue(newS3RemotePrefix)
+          .onChange((value) => {
+            newS3RemotePrefix = simpleTransRemotePrefix(value.trim());
+          })
+      )
+      .addButton((button) => {
+        button.setButtonText(t("confirm"));
+        button.onClick(() => {
+          new ChangeS3RemotePrefixModal(
+            this.app,
+            this.plugin,
+            simpleTransRemotePrefix(newS3RemotePrefix.trim())
+          ).open();
+        });
+      });
+
+    new Setting(advDiv)
+      .setName(t("settings_s3_parts"))
+      .setDesc(t("settings_s3_parts_desc"))
+      .addDropdown((dropdown) => {
+        dropdown.addOption("1", "1");
+        dropdown.addOption("2", "2");
+        dropdown.addOption("3", "3");
+        dropdown.addOption("5", "5");
+        dropdown.addOption("10", "10");
+        dropdown.addOption("15", "15");
+        dropdown.addOption("20", "20 (default)");
+
+        dropdown
+          .setValue(`${this.plugin.settings.s3.partsConcurrency ?? 20}`)
+          .onChange(async (val) => {
+            const realVal = Number.parseInt(val);
+            this.plugin.settings.s3.partsConcurrency = realVal;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(advDiv)
+      .setName(t("settings_s3_accuratemtime"))
+      .setDesc(t("settings_s3_accuratemtime_desc"))
+      .addDropdown((dropdown) => {
+        dropdown
+          .addOption("disable", t("disable"))
+          .addOption("enable", t("enable"));
+
+        dropdown
+          .setValue(
+            `${this.plugin.settings.s3.useAccurateMTime ? "enable" : "disable"}`
+          )
+          .onChange(async (val) => {
+            if (val === "enable") {
+              this.plugin.settings.s3.useAccurateMTime = true;
+            } else {
+              this.plugin.settings.s3.useAccurateMTime = false;
+            }
+            await this.plugin.saveSettings();
+          });
+      });
+
+    if (VALID_REQURL && !requireApiVersion(API_VER_ENSURE_REQURL_OK)) {
+      new Setting(advDiv)
+        .setName(t("settings_s3_bypasscorslocally"))
+        .setDesc(t("settings_s3_bypasscorslocally_desc"))
+        .addDropdown((dropdown) => {
+          dropdown
+            .addOption("disable", t("disable"))
+            .addOption("enable", t("enable"));
+
+          dropdown
+            .setValue(
+              `${
+                this.plugin.settings.s3.bypassCorsLocally ? "enable" : "disable"
+              }`
+            )
+            .onChange(async (value) => {
+              if (value === "enable") {
+                this.plugin.settings.s3.bypassCorsLocally = true;
+              } else {
+                this.plugin.settings.s3.bypassCorsLocally = false;
+              }
+              await this.plugin.saveSettings();
+            });
+        });
+    }
+
+    new Setting(advDiv)
+      .setName(t("settings_skiplargefiles"))
+      .setDesc(t("settings_skiplargefiles_desc"))
+      .addDropdown((dropdown) => {
+        dropdown.addOption("-1", t("settings_skiplargefiles_notset"));
+
+        const mbs = [1, 5, 10, 20, 50, 100, 200, 500, 1000];
+        for (const mb of mbs) {
+          dropdown.addOption(`${mb * 1000 * 1000}`, `${mb} MB`);
+        }
+        dropdown
+          .setValue(`${this.plugin.settings.skipSizeLargerThan ?? -1}`)
+          .onChange(async (val) => {
+            this.plugin.settings.skipSizeLargerThan = Number.parseInt(val);
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(advDiv)
       .setName(t("settings_ignorepaths"))
       .setDesc(t("settings_ignorepaths_desc"))
       .setClass("ignorepaths-settings")
@@ -673,7 +673,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         textArea.inputEl.addClass("ignorepaths-textarea");
       });
 
-    new Setting(basicDiv)
+    new Setting(advDiv)
       .setName(t("settings_onlyallowpaths"))
       .setDesc(t("settings_onlyallowpaths_desc"))
       .setClass("onlyallowpaths-settings")
@@ -692,15 +692,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
 
         textArea.inputEl.addClass("onlyallowpaths-textarea");
       });
-
-    //////////////////////////////////////////////////
-    // below for advanced settings
-    //////////////////////////////////////////////////
-
-    const advDiv = containerEl.createEl("div");
-    advDiv.createEl("h2", {
-      text: t("settings_adv"),
-    });
 
     new Setting(advDiv)
       .setName(t("settings_concurrency"))
@@ -915,8 +906,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     // below for debug
     //////////////////////////////////////////////////
 
-    const debugDiv = containerEl.createEl("div");
-    debugDiv.createEl("h2", { text: t("settings_debug") });
+    const debugDiv = createCollapsibleSection(containerEl, t("settings_debug"));
 
     new Setting(debugDiv)
       .setName(t("settings_debuglevel"))
@@ -934,104 +924,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(debugDiv)
-      .setName(t("settings_outputsettingsconsole"))
-      .setDesc(t("settings_outputsettingsconsole_desc"))
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_outputsettingsconsole_button"));
-        button.onClick(async () => {
-          const c = await this.plugin.loadData();
-          console.info(c);
-          new Notice(t("settings_outputsettingsconsole_notice"));
-        });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_viewconsolelog"))
-      .setDesc(stringToFragment(t("settings_viewconsolelog_desc")));
-
-    const debugDivExportSyncPlans = new Setting(debugDiv)
-      .setName(t("settings_syncplans"))
-      .setDesc(t("settings_syncplans_desc"));
-    debugDivExportSyncPlans.settingEl.addClass("setting-need-wrapping");
-    debugDivExportSyncPlans
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_syncplans_button_1_only_change"));
-        button.onClick(async () => {
-          await exportVaultSyncPlansToFiles(
-            this.plugin.db,
-            this.app.vault,
-            this.plugin.vaultRandomID,
-            1,
-            true
-          );
-          new Notice(t("settings_syncplans_notice"));
-        });
-      })
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_syncplans_button_5_only_change"));
-        button.onClick(async () => {
-          await exportVaultSyncPlansToFiles(
-            this.plugin.db,
-            this.app.vault,
-            this.plugin.vaultRandomID,
-            5,
-            true
-          );
-          new Notice(t("settings_syncplans_notice"));
-        });
-      })
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_syncplans_button_1"));
-        button.onClick(async () => {
-          await exportVaultSyncPlansToFiles(
-            this.plugin.db,
-            this.app.vault,
-            this.plugin.vaultRandomID,
-            1,
-            false
-          );
-          new Notice(t("settings_syncplans_notice"));
-        });
-      })
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_syncplans_button_5"));
-        button.onClick(async () => {
-          await exportVaultSyncPlansToFiles(
-            this.plugin.db,
-            this.app.vault,
-            this.plugin.vaultRandomID,
-            5,
-            false
-          );
-          new Notice(t("settings_syncplans_notice"));
-        });
-      })
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_syncplans_button_all"));
-        button.onClick(async () => {
-          await exportVaultSyncPlansToFiles(
-            this.plugin.db,
-            this.app.vault,
-            this.plugin.vaultRandomID,
-            -1,
-            false
-          );
-          new Notice(t("settings_syncplans_notice"));
-        });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_delsyncplans"))
-      .setDesc(t("settings_delsyncplans_desc"))
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_delsyncplans_button"));
-        button.onClick(async () => {
-          await clearAllSyncPlanRecords(this.plugin.db);
-          new Notice(t("settings_delsyncplans_notice"));
-        });
-      });
-
-    new Setting(debugDiv)
       .setName(t("settings_delprevsync"))
       .setDesc(t("settings_delprevsync_desc"))
       .addButton(async (button) => {
@@ -1042,89 +934,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             this.plugin.vaultRandomID
           );
           new Notice(t("settings_delprevsync_notice"));
-        });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_profiler_results"))
-      .setDesc(t("settings_profiler_results_desc"))
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_profiler_results_button_all"));
-        button.onClick(async () => {
-          await exportVaultProfilerResultsToFiles(
-            this.plugin.db,
-            this.app.vault,
-            this.plugin.vaultRandomID
-          );
-          new Notice(t("settings_profiler_results_notice"));
-        });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_profiler_enableprofiler"))
-      .setDesc(t("settings_profiler_enableprofiler_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("enable", t("enable"));
-        dropdown.addOption("disable", t("disable"));
-        dropdown
-          .setValue(
-            this.plugin.settings.profiler?.enable ? "enable" : "disable"
-          )
-          .onChange(async (val: string) => {
-            if (this.plugin.settings.profiler === undefined) {
-              this.plugin.settings.profiler = { ...DEFAULT_PROFILER_CONFIG };
-            }
-            this.plugin.settings.profiler.enable = val === "enable";
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_profiler_enabledebugprint"))
-      .setDesc(t("settings_profiler_enabledebugprint_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("enable", t("enable"));
-        dropdown.addOption("disable", t("disable"));
-        dropdown
-          .setValue(
-            this.plugin.settings.profiler?.enablePrinting ? "enable" : "disable"
-          )
-          .onChange(async (val: string) => {
-            if (this.plugin.settings.profiler === undefined) {
-              this.plugin.settings.profiler = { ...DEFAULT_PROFILER_CONFIG };
-            }
-            this.plugin.settings.profiler.enablePrinting = val === "enable";
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_profiler_recordsize"))
-      .setDesc(t("settings_profiler_recordsize_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("enable", t("enable"));
-        dropdown.addOption("disable", t("disable"));
-        dropdown
-          .setValue(
-            this.plugin.settings.profiler?.recordSize ? "enable" : "disable"
-          )
-          .onChange(async (val: string) => {
-            if (this.plugin.settings.profiler === undefined) {
-              this.plugin.settings.profiler = { ...DEFAULT_PROFILER_CONFIG };
-            }
-            this.plugin.settings.profiler.recordSize = val === "enable";
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(debugDiv)
-      .setName(t("settings_outputbasepathvaultid"))
-      .setDesc(t("settings_outputbasepathvaultid_desc"))
-      .addButton(async (button) => {
-        button.setButtonText(t("settings_outputbasepathvaultid_button"));
-        button.onClick(async () => {
-          new Notice(this.plugin.getVaultBasePath());
-          new Notice(this.plugin.vaultRandomID);
         });
       });
 

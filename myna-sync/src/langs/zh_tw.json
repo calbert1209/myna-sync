@@ -70,7 +70,7 @@
   "modal_sizesconflict_desc": "您設定了跳過同步大於 {{thresholdMB}} MB（{{thresholdBytes}} bytes）的檔案。\n但是以下檔案的大小，在一端大於閾值，在另一端則小於閾值。\n為了避免意外的覆蓋或刪除，外掛停止了運作，您需要手動處理至少一端的檔案。",
   "modal_sizesconflict_copybutton": "點選以複製以下所有檔案大小衝突資訊",
   "modal_sizesconflict_copynotice": "所有的檔案大小衝突資訊，已被複制到剪貼簿！",
-  "settings_basic": "基本設定",
+  "settings_basic": "同步與加密",
   "settings_password": "密碼",
   "settings_password_desc": "選擇或建立一個用於端到端加密密碼的 Obsidian Secret（留空表示不加密）。data.json 中僅儲存 Secret 引用 ID，密碼本身由 Obsidian 的 SecretStorage 管理。修改密碼後，請手動刪除遠端檔案並重新同步以重新上傳加密檔案。",
   "settings_autorun": "自動執行",
