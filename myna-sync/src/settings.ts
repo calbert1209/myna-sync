@@ -241,16 +241,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
 
     const s3LongDescDiv = s3Div.createEl("div", { cls: "settings-long-desc" });
 
-    for (const c of [
-      t("settings_s3_disclaimer1"),
-      t("settings_s3_disclaimer2"),
-    ]) {
-      s3LongDescDiv.createEl("p", {
-        text: c,
-        cls: "s3-disclaimer",
-      });
-    }
-
     if (!VALID_REQURL) {
       s3LongDescDiv.createEl("p", {
         text: t("settings_s3_cors"),

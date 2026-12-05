@@ -107,8 +107,6 @@
   "settings_remoteprefix_s3": "修改远端前缀路径（实验性质）",
   "settings_remoteprefix_s3_desc": "默认设定 s3 保存在存储桶（Bucket）的根目录。您可以在这里修改路径前缀，或者保持为空保持默认设置。您需要点击“确认”。",
   "settings_s3": "S3 或兼容 S3 的服务的设置",
-  "settings_s3_disclaimer1": "声明：本插件不是 Amazon 的官方产品。",
-  "settings_s3_disclaimer2": "声明：您所输入的信息存储于本地。其它有害的或者出错的插件，是有可能读取到这些信息的。如果您发现了存储桶有不符合预期的访问，请立刻从 AWS（或其它 S3 服务商）删除记录于此的 access key。",
   "settings_s3_cors": "您需要设置 CORS，从而允许这些源的请求访问：app://obsidian.md 和 capacitor://localhost 和 http://localhost 且增加 ETag 到暴露 headers 里。",
   "settings_s3_prod": "一些可参考的 Amazon S3 官方文档：",
   "settings_s3_prod1": "服务地址（Endpoint）和区域（Region）信息",
