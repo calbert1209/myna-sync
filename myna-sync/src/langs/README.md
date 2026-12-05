@@ -1,4 +1,4 @@
-# Translations for Remotely Save
+# Translations for Myna Sync
 
 ## How To Add A Language?
 

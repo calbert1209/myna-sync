@@ -21,12 +21,12 @@ export abstract class FakeFs {
   async checkConnectCommonOps(callbackFunc?: any) {
     try {
       console.info(`check connect: create folder`);
-      const folderName = `rs-test-folder-${nanoid()}/`;
+      const folderName = `myna-sync-test-folder-${nanoid()}/`;
       await this.mkdir(folderName);
       // await delay(3000);
 
       console.info(`check connect: upload file`);
-      const filename = `${folderName}rs-test-file-${nanoid()}`;
+      const filename = `${folderName}myna-sync-test-file-${nanoid()}`;
       const ctime = Date.now();
       const mtime1 = Date.now();
       const content1 = new ArrayBuffer(100);
