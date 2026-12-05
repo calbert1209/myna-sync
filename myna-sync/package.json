@@ -7,7 +7,7 @@
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "format": "npx @biomejs/biome check --write .",
     "lint": "npx @biomejs/biome check .",
-    "clean": "npx rimraf main.js",
+    "clean": "npx rimraf dist main.js",
     "test": "mocha --import=tsx 'tests/**/*.ts'"
   },
   "browser": {
