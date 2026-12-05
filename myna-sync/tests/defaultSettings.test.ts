@@ -6,6 +6,7 @@ const obsidianStub = {
   Plugin: class {},
   PluginSettingTab: class {},
   Modal: class {},
+  SecretComponent: class {},
   Setting: class {},
   Notice: class {},
   Events: class {},
@@ -52,11 +53,13 @@ const FORBIDDEN_BACKEND_AND_PRO_KEYS = [
   "syncBookmarks",
   "obfuscateSettingFile",
   "agreeToUseSyncV3",
+  "password",
 ] as const;
 
 const FORBIDDEN_S3_KEYS = [
   "reverseProxyNoSignUrl",
   "generateFolderObject",
+  "s3SecretAccessKey",
 ] as const;
 
 describe("DEFAULT_SETTINGS tests", () => {
@@ -115,5 +118,7 @@ describe("DEFAULT_SETTINGS tests", () => {
       );
     }
     assert.equal(DEFAULT_SETTINGS.s3.remotePrefix, "");
+    assert.equal(DEFAULT_SETTINGS.s3.s3SecretAccessKeySecretId, "");
+    assert.equal(DEFAULT_SETTINGS.passwordSecretId, "");
   });
 });

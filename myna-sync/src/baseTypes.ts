@@ -15,7 +15,14 @@ export interface S3Config {
   s3Endpoint: string;
   s3Region: string;
   s3AccessKeyID: string;
-  s3SecretAccessKey: string;
+  /**
+   * Runtime-only secret resolved from Obsidian SecretStorage; stripped before saving.
+   */
+  s3SecretAccessKey?: string;
+  /**
+   * SecretStorage ID referencing the S3 Secret Access Key.
+   */
+  s3SecretAccessKeySecretId?: string;
   s3BucketName: string;
 
   partsConcurrency?: number;
@@ -50,7 +57,14 @@ export interface ProfilerConfig {
 export interface MynaSyncPluginSettings {
   s3: S3Config;
 
-  password: string;
+  /**
+   * Runtime-only encryption password resolved from Obsidian SecretStorage; stripped before saving.
+   */
+  password?: string;
+  /**
+   * SecretStorage ID referencing the OpenSSL encryption password.
+   */
+  passwordSecretId?: string;
   serviceType: SUPPORTED_SERVICES_TYPE;
   currLogLevel?: string;
   autoRunEveryMilliseconds?: number;

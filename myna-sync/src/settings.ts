@@ -7,6 +7,7 @@ import {
   Platform,
   type Plugin,
   PluginSettingTab,
+  SecretComponent,
   Setting,
   type TextComponent,
   requireApiVersion,
@@ -20,7 +21,7 @@ import type {
   SyncTriggerSourceType,
 } from "./baseTypes";
 import { API_VER_ENSURE_REQURL_OK, VALID_REQURL } from "./baseTypesObs";
-import { messyConfigToNormal } from "./configPersist";
+import { resolveRuntimeSecrets } from "./configPersist";
 import {
   exportVaultProfilerResultsToFiles,
   exportVaultSyncPlansToFiles,
@@ -106,78 +107,6 @@ export function applyS3Preset(s3: S3Config, preset: S3PresetType): S3Config {
     ...defaults,
     preset,
   };
-}
-
-class PasswordModal extends Modal {
-  plugin: MynaSyncPluginLike;
-  newPassword: string;
-  constructor(app: App, plugin: MynaSyncPluginLike, newPassword: string) {
-    super(app);
-    this.plugin = plugin;
-    this.newPassword = newPassword;
-  }
-
-  onOpen() {
-    const { contentEl } = this;
-
-    const t = (x: TransItemType, vars?: Record<string, string>) => {
-      return this.plugin.i18n.t(x, vars);
-    };
-
-    contentEl.createEl("h2", { text: t("modal_password_title") });
-    t("modal_password_shortdesc")
-      .split("\n")
-      .forEach((val) => {
-        contentEl.createEl("p", {
-          text: val,
-        });
-      });
-
-    [
-      t("modal_password_attn1"),
-      t("modal_password_attn2"),
-      t("modal_password_attn3"),
-      t("modal_password_attn4"),
-      t("modal_password_attn5"),
-    ].forEach((val, idx) => {
-      if (idx < 3) {
-        contentEl.createEl("p", {
-          text: val,
-          cls: "password-disclaimer",
-        });
-      } else {
-        contentEl.createEl("p", {
-          text: val,
-        });
-      }
-    });
-
-    new Setting(contentEl)
-      .addButton((button) => {
-        button.setButtonText(t("modal_password_secondconfirm"));
-        button.onClick(async () => {
-          this.plugin.settings.password = this.newPassword;
-          this.plugin.settings.encryptionMethod =
-            this.newPassword !== "" ? "openssl-base64" : "unknown";
-
-          await this.plugin.saveSettings();
-          new Notice(t("modal_password_notice"));
-          this.close();
-        });
-        button.setClass("password-second-confirm");
-      })
-      .addButton((button) => {
-        button.setButtonText(t("goback"));
-        button.onClick(() => {
-          this.close();
-        });
-      });
-  }
-
-  onClose() {
-    const { contentEl } = this;
-    contentEl.empty();
-  }
 }
 
 class ChangeS3RemotePrefixModal extends Modal {
@@ -424,16 +353,15 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(s3Div)
       .setName(t("settings_s3_secretaccesskey"))
       .setDesc(t("settings_s3_secretaccesskey_desc"))
-      .addText((text) => {
-        wrapTextWithPasswordHide(text);
-        text
-          .setPlaceholder("")
-          .setValue(`${this.plugin.settings.s3.s3SecretAccessKey}`)
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(this.plugin.settings.s3.s3SecretAccessKeySecretId ?? "")
           .onChange(async (value) => {
-            this.plugin.settings.s3.s3SecretAccessKey = value.trim();
+            this.plugin.settings.s3.s3SecretAccessKeySecretId =
+              value?.trim() ?? "";
             await this.plugin.saveSettings();
-          });
-      });
+          })
+      );
 
     new Setting(s3Div)
       .setName(t("settings_s3_bucketname"))
@@ -569,20 +497,29 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         button.setButtonText(t("settings_checkonnectivity_button"));
         button.onClick(async () => {
           new Notice(t("settings_checkonnectivity_checking"));
-          const client = getClient(
-            this.plugin.settings,
-            this.app.vault.getName(),
-            () => this.plugin.saveSettings()
-          );
-          const errors = { msg: "" };
-          const res = await client.checkConnect((err: unknown) => {
-            errors.msg = `${err}`;
-          });
-          if (res) {
-            new Notice(t("settings_s3_connect_succ"));
-          } else {
+          try {
+            const resolvedSettings = resolveRuntimeSecrets(
+              this.app.secretStorage,
+              this.plugin.settings
+            );
+            const client = getClient(
+              resolvedSettings,
+              this.app.vault.getName(),
+              () => this.plugin.saveSettings()
+            );
+            const errors = { msg: "" };
+            const res = await client.checkConnect((err: unknown) => {
+              errors.msg = `${err}`;
+            });
+            if (res) {
+              new Notice(t("settings_s3_connect_succ"));
+            } else {
+              new Notice(t("settings_s3_connect_fail"));
+              new Notice(errors.msg);
+            }
+          } catch (err) {
             new Notice(t("settings_s3_connect_fail"));
-            new Notice(errors.msg);
+            new Notice(`${err}`);
           }
         });
       });
@@ -594,27 +531,20 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     const basicDiv = containerEl.createEl("div");
     basicDiv.createEl("h2", { text: t("settings_basic") });
 
-    const passwordSetting = new Setting(basicDiv);
-
-    let newPassword = `${this.plugin.settings.password}`;
-    passwordSetting
+    new Setting(basicDiv)
       .setName(t("settings_password"))
       .setDesc(t("settings_password_desc"))
-      .addText((text) => {
-        wrapTextWithPasswordHide(text);
-        text
-          .setPlaceholder("")
-          .setValue(`${this.plugin.settings.password}`)
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(this.plugin.settings.passwordSecretId ?? "")
           .onChange(async (value) => {
-            newPassword = value.trim();
-          });
-      })
-      .addButton(async (button) => {
-        button.setButtonText(t("confirm"));
-        button.onClick(async () => {
-          new PasswordModal(this.app, this.plugin, newPassword).open();
-        });
-      });
+            const secretId = value?.trim() ?? "";
+            this.plugin.settings.passwordSecretId = secretId;
+            this.plugin.settings.encryptionMethod =
+              secretId !== "" ? "openssl-base64" : "unknown";
+            await this.plugin.saveSettings();
+          })
+      );
 
     new Setting(basicDiv)
       .setName(t("settings_autorun"))
@@ -1020,7 +950,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       .addButton(async (button) => {
         button.setButtonText(t("settings_outputsettingsconsole_button"));
         button.onClick(async () => {
-          const c = messyConfigToNormal(await this.plugin.loadData());
+          const c = await this.plugin.loadData();
           console.info(c);
           new Notice(t("settings_outputsettingsconsole_notice"));
         });

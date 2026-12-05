@@ -166,7 +166,7 @@ export const DEFAULT_S3_CONFIG: S3Config = {
   s3Endpoint: "",
   s3Region: "",
   s3AccessKeyID: "",
-  s3SecretAccessKey: "",
+  s3SecretAccessKeySecretId: "",
   s3BucketName: "",
   bypassCorsLocally: true,
   partsConcurrency: 20,
@@ -218,7 +218,7 @@ const getS3Client = (s3Config: S3Config) => {
       forcePathStyle: s3Config.forcePathStyle,
       credentials: {
         accessKeyId: s3Config.s3AccessKeyID,
-        secretAccessKey: s3Config.s3SecretAccessKey,
+        secretAccessKey: s3Config.s3SecretAccessKey ?? "",
       },
       requestHandler: new ObsHttpHandler(undefined),
     });
@@ -229,7 +229,7 @@ const getS3Client = (s3Config: S3Config) => {
       forcePathStyle: s3Config.forcePathStyle,
       credentials: {
         accessKeyId: s3Config.s3AccessKeyID,
-        secretAccessKey: s3Config.s3SecretAccessKey,
+        secretAccessKey: s3Config.s3SecretAccessKey ?? "",
       },
     });
   }

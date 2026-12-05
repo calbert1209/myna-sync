@@ -29,6 +29,7 @@ function createTestSettings(
       s3Region: "us-east-1",
       s3AccessKeyID: "test-access-key",
       s3SecretAccessKey: "test-secret-key",
+      s3SecretAccessKeySecretId: "test-s3-secret",
       s3BucketName: "test-bucket",
       partsConcurrency: 5,
       forcePathStyle: false,

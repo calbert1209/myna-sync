@@ -1,60 +1,59 @@
-import { base64url } from "rfc4648";
-import { reverseString } from "./misc";
-
+import cloneDeep from "lodash/cloneDeep";
 import type { MynaSyncPluginSettings } from "./baseTypes";
 
-const DEFAULT_README: string =
-  "The file contains sensitive info, so DO NOT take screenshot of, copy, or share it to anyone! It's also generated automatically, so do not edit it manually.";
-
-interface MessyConfigType {
-  readme: string;
-  d: string;
+export interface SecretStorageLike {
+  getSecret(id: string): string | null;
 }
 
 /**
- * this should accept the result after loadData();
+ * Strip runtime-only secret values before writing plain JSON to data.json.
  */
-export const messyConfigToNormal = (
-  x: MessyConfigType | MynaSyncPluginSettings | null | undefined
-): MynaSyncPluginSettings | null | undefined => {
-  if (x === null || x === undefined) {
-    console.debug("the messy config is null or undefined, skip");
-    return x as any;
+export const sanitizeSettingsForSave = (
+  settings: MynaSyncPluginSettings
+): MynaSyncPluginSettings => {
+  const sanitized = cloneDeep(settings);
+  if (sanitized.s3) {
+    delete sanitized.s3.s3SecretAccessKey;
   }
-  if ("readme" in x && "d" in x) {
-    // we should decode
-    const y = JSON.parse(
-      (
-        base64url.parse(reverseString(x["d"]), {
-          out: Buffer.allocUnsafe as any,
-          loose: true,
-        }) as Buffer
-      ).toString("utf-8")
-    );
-    return y;
-  } else {
-    // return as is
-    return x;
-  }
+  delete sanitized.password;
+  return sanitized;
 };
 
 /**
- * this should accept the result of original config
+ * Resolve SecretStorage references into a runtime-only settings clone
+ * without mutating the persisted settings object.
  */
-export const normalConfigToMessy = (
-  x: MynaSyncPluginSettings | null | undefined
-) => {
-  if (x === null || x === undefined) {
-    console.debug("the normal config is null or undefined, skip");
-    return x;
+export const resolveRuntimeSecrets = (
+  secretStorage: SecretStorageLike | undefined,
+  settings: MynaSyncPluginSettings
+): MynaSyncPluginSettings => {
+  const resolved = cloneDeep(settings);
+
+  const s3SecretId = resolved.s3?.s3SecretAccessKeySecretId?.trim() ?? "";
+  if (s3SecretId !== "") {
+    const secretVal = secretStorage?.getSecret(s3SecretId) ?? null;
+    if (secretVal === null) {
+      throw new Error(
+        `S3 Secret Access Key "${s3SecretId}" was not found in Obsidian SecretStorage.`
+      );
+    }
+    resolved.s3.s3SecretAccessKey = secretVal;
+  } else {
+    resolved.s3.s3SecretAccessKey = resolved.s3.s3SecretAccessKey ?? "";
   }
-  const y = {
-    readme: DEFAULT_README,
-    d: reverseString(
-      base64url.stringify(Buffer.from(JSON.stringify(x), "utf-8"), {
-        pad: false,
-      })
-    ),
-  };
-  return y;
+
+  const passwordSecretId = resolved.passwordSecretId?.trim() ?? "";
+  if (passwordSecretId !== "") {
+    const passwordVal = secretStorage?.getSecret(passwordSecretId) ?? null;
+    if (passwordVal === null) {
+      throw new Error(
+        `Encryption password "${passwordSecretId}" was not found in Obsidian SecretStorage.`
+      );
+    }
+    resolved.password = passwordVal;
+  } else {
+    resolved.password = resolved.password ?? "";
+  }
+
+  return resolved;
 };

@@ -1,20 +1,23 @@
 import { strict as assert } from "assert";
 
 import type { MynaSyncPluginSettings } from "../src/baseTypes";
-import { messyConfigToNormal, normalConfigToMessy } from "../src/configPersist";
+import {
+  resolveRuntimeSecrets,
+  sanitizeSettingsForSave,
+} from "../src/configPersist";
 
-const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
+const BASE_SETTINGS: MynaSyncPluginSettings = {
   s3: {
     s3Endpoint: "https://s3.us-east-1.amazonaws.com",
     s3Region: "us-east-1",
     s3AccessKeyID: "acc",
-    s3SecretAccessKey: "sec-测试中文-🍎",
+    s3SecretAccessKeySecretId: "myna-s3-secret",
     s3BucketName: "my-vault-bucket",
     forcePathStyle: false,
     remotePrefix: "vault/",
     preset: "aws",
   },
-  password: "password",
+  passwordSecretId: "myna-enc-password",
   serviceType: "s3",
   encryptionMethod: "openssl-base64",
   currLogLevel: "info",
@@ -22,25 +25,75 @@ const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   enableStatusBarInfo: true,
 };
 
-describe("Config Persist tests", () => {
-  it("should encrypt and decrypt S3 and openssl-base64 settings back and forth correctly", async () => {
-    const k = DEFAULT_SETTINGS;
-    const k2 = normalConfigToMessy(k);
-    assert.ok(k2 !== null && k2 !== undefined);
-    assert.ok("readme" in k2 && "d" in k2);
-    assert.equal(k2.d.includes("sec-"), false);
+describe("Config Persist & SecretStorage tests", () => {
+  it("should strip runtime secrets on sanitizeSettingsForSave without obfuscating JSON", () => {
+    const dirty: MynaSyncPluginSettings = {
+      ...BASE_SETTINGS,
+      s3: {
+        ...BASE_SETTINGS.s3,
+        s3SecretAccessKey: "raw-secret-key",
+      },
+      password: "raw-encryption-password",
+    };
 
-    const k3 = messyConfigToNormal(k2);
-    assert.deepEqual(k3, k);
-    assert.equal(k3?.serviceType, "s3");
-    assert.equal(k3?.encryptionMethod, "openssl-base64");
+    const saved = sanitizeSettingsForSave(dirty);
+
+    assert.equal("s3SecretAccessKey" in saved.s3, false);
+    assert.equal("password" in saved, false);
+    assert.equal(saved.s3.s3SecretAccessKeySecretId, "myna-s3-secret");
+    assert.equal(saved.passwordSecretId, "myna-enc-password");
+    assert.equal(saved.s3.s3BucketName, "my-vault-bucket");
+
+    // Plain JSON round-trip preserves structure without obfuscation
+    const roundTripped = JSON.parse(
+      JSON.stringify(saved)
+    ) as MynaSyncPluginSettings;
+    assert.deepEqual(roundTripped, saved);
   });
 
-  it("should pass through null, undefined, and plain settings unchanged", async () => {
-    assert.equal(normalConfigToMessy(null), null);
-    assert.equal(normalConfigToMessy(undefined), undefined);
-    assert.equal(messyConfigToNormal(null), null);
-    assert.equal(messyConfigToNormal(undefined), undefined);
-    assert.deepEqual(messyConfigToNormal(DEFAULT_SETTINGS), DEFAULT_SETTINGS);
+  it("should resolve SecretStorage IDs into a runtime clone without mutating persisted settings", () => {
+    const secrets = new Map<string, string>([
+      ["myna-s3-secret", "sec-测试中文-🍎"],
+      ["myna-enc-password", "super-secret-pass"],
+    ]);
+    const mockStorage = {
+      getSecret: (id: string) => secrets.get(id) ?? null,
+    };
+
+    const resolved = resolveRuntimeSecrets(mockStorage, BASE_SETTINGS);
+
+    assert.equal(resolved.s3.s3SecretAccessKey, "sec-测试中文-🍎");
+    assert.equal(resolved.password, "super-secret-pass");
+    assert.equal("s3SecretAccessKey" in BASE_SETTINGS.s3, false);
+    assert.equal("password" in BASE_SETTINGS, false);
+  });
+
+  it("should default empty secret IDs to empty strings", () => {
+    const noSecrets: MynaSyncPluginSettings = {
+      ...BASE_SETTINGS,
+      s3: {
+        ...BASE_SETTINGS.s3,
+        s3SecretAccessKeySecretId: "",
+      },
+      passwordSecretId: "",
+    };
+    const mockStorage = {
+      getSecret: () => null,
+    };
+
+    const resolved = resolveRuntimeSecrets(mockStorage, noSecrets);
+    assert.equal(resolved.s3.s3SecretAccessKey, "");
+    assert.equal(resolved.password, "");
+  });
+
+  it("should throw a clear error when a configured secret ID is missing from SecretStorage", () => {
+    const mockStorage = {
+      getSecret: () => null,
+    };
+
+    assert.throws(
+      () => resolveRuntimeSecrets(mockStorage, BASE_SETTINGS),
+      /myna-s3-secret/
+    );
   });
 });

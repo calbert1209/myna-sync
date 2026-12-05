@@ -14,6 +14,7 @@ const obsidianStub = {
     isDesktopApp: true,
   },
   PluginSettingTab: class PluginSettingTab {},
+  SecretComponent: class SecretComponent {},
   Setting: class Setting {},
   moment: {
     locale: () => "en",
@@ -33,7 +34,7 @@ function createBaseS3Config(overrides?: Partial<S3Config>): S3Config {
     s3Endpoint: "",
     s3Region: "",
     s3AccessKeyID: "AKIA_TEST_KEY",
-    s3SecretAccessKey: "SECRET_TEST_KEY",
+    s3SecretAccessKeySecretId: "test-s3-secret",
     s3BucketName: "my-obsidian-vault",
     partsConcurrency: 10,
     forcePathStyle: false,
@@ -96,7 +97,10 @@ describe("settings S3 provider presets", () => {
     assert.equal(updated.forcePathStyle, false);
     assert.equal(updated.s3BucketName, base.s3BucketName);
     assert.equal(updated.s3AccessKeyID, base.s3AccessKeyID);
-    assert.equal(updated.s3SecretAccessKey, base.s3SecretAccessKey);
+    assert.equal(
+      updated.s3SecretAccessKeySecretId,
+      base.s3SecretAccessKeySecretId
+    );
   });
 
   it("should populate Cloudflare R2 preset defaults", () => {
@@ -164,7 +168,10 @@ describe("settings S3 provider presets", () => {
 
     // Non-preset fields must remain intact
     assert.equal(withR2.s3AccessKeyID, original.s3AccessKeyID);
-    assert.equal(withR2.s3SecretAccessKey, original.s3SecretAccessKey);
+    assert.equal(
+      withR2.s3SecretAccessKeySecretId,
+      original.s3SecretAccessKeySecretId
+    );
     assert.equal(withR2.s3BucketName, original.s3BucketName);
     assert.equal(withR2.partsConcurrency, 15);
     assert.equal(withR2.remotePrefix, "notes/");

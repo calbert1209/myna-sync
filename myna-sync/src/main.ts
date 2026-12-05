@@ -17,7 +17,10 @@ import type {
   SyncTriggerSourceType,
 } from "./baseTypes";
 import { API_VER_ENSURE_REQURL_OK } from "./baseTypesObs";
-import { messyConfigToNormal, normalConfigToMessy } from "./configPersist";
+import {
+  resolveRuntimeSecrets,
+  sanitizeSettingsForSave,
+} from "./configPersist";
 import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { FakeFsEncrypt } from "./fsEncrypt";
 import { getClient } from "./fsGetter";
@@ -43,7 +46,7 @@ import { syncer } from "./sync";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   s3: DEFAULT_S3_CONFIG,
-  password: "",
+  passwordSecretId: "",
   serviceType: "s3",
   currLogLevel: "info",
   // vaultRandomID: "", // deprecated
@@ -138,22 +141,26 @@ export class MynaSyncPlugin extends Plugin {
         this.settings.profiler?.recordSize ?? false
       );
     }
+    const resolvedSettings = resolveRuntimeSecrets(
+      this.app.secretStorage,
+      this.settings
+    );
     const fsLocal = new FakeFsLocal(
       this.app.vault,
       this.app.vault.configDir,
       this.manifest.id,
       profiler,
-      this.settings.deleteToWhere ?? "system"
+      resolvedSettings.deleteToWhere ?? "system"
     );
     const fsRemote = getClient(
-      this.settings,
+      resolvedSettings,
       this.app.vault.getName(),
       async () => await this.saveSettings()
     );
     const fsEncrypt = new FakeFsEncrypt(
       fsRemote,
-      this.settings.password ?? "",
-      this.settings.encryptionMethod ?? "openssl-base64"
+      resolvedSettings.password ?? "",
+      resolvedSettings.encryptionMethod ?? "openssl-base64"
     );
 
     const t = (x: TransItemType, vars?: any) => {
@@ -391,7 +398,7 @@ export class MynaSyncPlugin extends Plugin {
       profileID,
       this.vaultRandomID,
       this.app.vault.configDir,
-      this.settings,
+      resolvedSettings,
       this.manifest.version,
       configSaver,
       getProtectError,
@@ -615,7 +622,7 @@ export class MynaSyncPlugin extends Plugin {
     this.settings = Object.assign(
       {},
       cloneDeep(DEFAULT_SETTINGS),
-      messyConfigToNormal(await this.loadData())
+      await this.loadData()
     );
 
     this.settings.serviceType = "s3";
@@ -623,6 +630,14 @@ export class MynaSyncPlugin extends Plugin {
     if (this.settings.s3 === undefined) {
       this.settings.s3 = cloneDeep(DEFAULT_S3_CONFIG);
     }
+    if (this.settings.s3.s3SecretAccessKeySecretId === undefined) {
+      this.settings.s3.s3SecretAccessKeySecretId = "";
+    }
+    delete this.settings.s3.s3SecretAccessKey;
+    if (this.settings.passwordSecretId === undefined) {
+      this.settings.passwordSecretId = "";
+    }
+    delete this.settings.password;
     if (this.settings.s3.partsConcurrency === undefined) {
       this.settings.s3.partsConcurrency = 20;
     }
@@ -695,7 +710,7 @@ export class MynaSyncPlugin extends Plugin {
   }
 
   async saveSettings() {
-    await this.saveData(normalConfigToMessy(this.settings));
+    await this.saveData(sanitizeSettingsForSave(this.settings));
   }
 
   /**

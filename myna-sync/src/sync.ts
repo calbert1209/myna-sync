@@ -1110,7 +1110,7 @@ const getSyncPlanInplace = async (
       generateTimeFmt: currTimeFmt,
       service: settings.serviceType,
       concurrency: settings.concurrency,
-      hasPassword: settings.password !== "",
+      hasPassword: (settings.password ?? "") !== "",
       syncUnderscoreItems: settings.syncUnderscoreItems,
       skipSizeLargerThan: settings.skipSizeLargerThan,
       protectModifyPercentage: settings.protectModifyPercentage,
