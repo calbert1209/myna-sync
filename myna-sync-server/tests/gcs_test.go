@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -14,12 +16,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"s3-gateway/internal/storage"
+	"myna-sync-server/internal/api"
+	"myna-sync-server/internal/auth"
+	"myna-sync-server/internal/storage"
 )
 
 type mockGCSObject struct {
@@ -97,7 +102,7 @@ func (m *mockGCSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			switch r.Method {
 			case http.MethodGet:
 				if r.URL.Query().Get("alt") == "media" {
-					m.serveMedia(w, objKey)
+					m.serveMedia(w, r, objKey)
 					return
 				}
 				m.handleGetMeta(w, objKey)
@@ -114,7 +119,7 @@ func (m *mockGCSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	trimmed := strings.TrimPrefix(path, "/")
 	if prefix := m.bucket + "/"; strings.HasPrefix(trimmed, prefix) && r.Method == http.MethodGet {
 		objKey, _ := url.PathUnescape(strings.TrimPrefix(trimmed, prefix))
-		m.serveMedia(w, objKey)
+		m.serveMedia(w, r, objKey)
 		return
 	}
 
@@ -123,23 +128,45 @@ func (m *mockGCSServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (m *mockGCSServer) handleList(w http.ResponseWriter, r *http.Request) {
 	prefix := r.URL.Query().Get("prefix")
+	delimiter := r.URL.Query().Get("delimiter")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
 	var items []map[string]any
+	prefixSet := make(map[string]struct{})
+
 	for _, obj := range m.objects {
 		if prefix != "" && !strings.HasPrefix(obj.Name, prefix) {
 			continue
 		}
+		if delimiter != "" {
+			rest := strings.TrimPrefix(obj.Name, prefix)
+			if idx := strings.Index(rest, delimiter); idx >= 0 {
+				prefixSet[prefix+rest[:idx+len(delimiter)]] = struct{}{}
+				continue
+			}
+		}
 		items = append(items, m.objectJSON(obj))
 	}
+
 	sort.Slice(items, func(i, j int) bool {
 		return items[i]["name"].(string) < items[j]["name"].(string)
 	})
-	writeJSON(w, http.StatusOK, map[string]any{
+
+	prefixes := make([]string, 0, len(prefixSet))
+	for p := range prefixSet {
+		prefixes = append(prefixes, p)
+	}
+	sort.Strings(prefixes)
+
+	resp := map[string]any{
 		"kind":  "storage#objects",
 		"items": items,
-	})
+	}
+	if len(prefixes) > 0 {
+		resp["prefixes"] = prefixes
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (m *mockGCSServer) handleGetMeta(w http.ResponseWriter, key string) {
@@ -161,18 +188,61 @@ func (m *mockGCSServer) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, _ := url.PathUnescape(parts[2])
-	m.serveMedia(w, key)
+	m.serveMedia(w, r, key)
 }
 
-func (m *mockGCSServer) serveMedia(w http.ResponseWriter, key string) {
+func (m *mockGCSServer) serveMedia(w http.ResponseWriter, r *http.Request, key string) {
 	m.mu.RLock()
 	obj, ok := m.objects[key]
 	m.mu.RUnlock()
 	if !ok {
-		http.NotFound(w, nil)
+		http.NotFound(w, r)
 		return
 	}
+
+	total := int64(len(obj.Data))
+	if rangeHdr := r.Header.Get("Range"); rangeHdr != "" && strings.HasPrefix(rangeHdr, "bytes=") {
+		spec := strings.TrimPrefix(rangeHdr, "bytes=")
+		startStr, endStr, found := strings.Cut(spec, "-")
+		if !found || startStr == "" {
+			http.Error(w, "invalid range", http.StatusBadRequest)
+			return
+		}
+		start, err := strconv.ParseInt(startStr, 10, 64)
+		if err != nil || start < 0 {
+			http.Error(w, "invalid range start", http.StatusBadRequest)
+			return
+		}
+		if total == 0 || start >= total {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		end := total - 1
+		if endStr != "" {
+			parsedEnd, err := strconv.ParseInt(endStr, 10, 64)
+			if err != nil || parsedEnd < start {
+				http.Error(w, "invalid range end", http.StatusBadRequest)
+				return
+			}
+			if parsedEnd < end {
+				end = parsedEnd
+			}
+		}
+
+		slice := obj.Data[start : end+1]
+		w.Header().Set("Content-Type", obj.ContentType)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.FormatInt(int64(len(slice)), 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(slice)
+		return
+	}
+
 	w.Header().Set("Content-Type", obj.ContentType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Length", strconv.FormatInt(total, 10))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(obj.Data)
 }
@@ -304,143 +374,216 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func setupGCSDriverTest(t *testing.T) (*storage.GCSDriver, *mockGCSServer) {
+func setupGCSV1Server(t *testing.T) (*httptest.Server, *mockGCSServer, []byte) {
 	t.Helper()
-	const bucket = "obsidian-gcs-bucket"
-	mock := newMockGCSServer(bucket)
-	ts := httptest.NewServer(mock)
-	t.Cleanup(ts.Close)
+	const bucket = "myna-gcs-bucket"
+	mockGCS := newMockGCSServer(bucket)
+	gcsTS := httptest.NewServer(mockGCS)
+	t.Cleanup(gcsTS.Close)
 
-	t.Setenv("STORAGE_EMULATOR_HOST", ts.URL)
+	t.Setenv("STORAGE_EMULATOR_HOST", gcsTS.URL)
 
-	driver, err := storage.NewGCSDriver(context.Background(), bucket)
+	store, err := storage.NewGCSBlobStore(context.Background(), bucket)
 	if err != nil {
-		t.Fatalf("NewGCSDriver failed: %v", err)
+		t.Fatalf("NewGCSBlobStore failed: %v", err)
 	}
-	return driver, mock
+	t.Cleanup(func() {
+		_ = store.Close()
+	})
+
+	authSecret := []byte("gcs-test-auth-secret")
+	uploadSecret := []byte("gcs-test-upload-secret")
+	reader := func(ctx context.Context, key string) ([]byte, error) {
+		rc, _, err := store.Get(ctx, key, nil)
+		if err != nil {
+			if errors.Is(err, storage.ErrBlobNotFound) {
+				return nil, auth.ErrNotFound
+			}
+			return nil, err
+		}
+		defer rc.Close()
+		return io.ReadAll(rc)
+	}
+
+	revocations := auth.NewRevocationChecker(reader, 30*time.Second)
+	authenticator := auth.NewHMACAuthenticator(authSecret, revocations)
+	handler := api.NewRouter(store, authenticator, uploadSecret)
+
+	apiTS := httptest.NewServer(handler)
+	t.Cleanup(apiTS.Close)
+	return apiTS, mockGCS, authSecret
 }
 
-func TestGCSDriverOperations(t *testing.T) {
-	driver, mock := setupGCSDriverTest(t)
-	ctx := context.Background()
-	const bucket = "obsidian-gcs-bucket"
+func TestGCSBlobStoreV1RouterFlow(t *testing.T) {
+	apiTS, mockGCS, authSecret := setupGCSV1Server(t)
 
-	// 1. HeadBucket
-	if err := driver.HeadBucket(ctx, bucket); err != nil {
-		t.Fatalf("HeadBucket failed: %v", err)
-	}
-
-	// 2. 0-byte folder marker
-	if _, err := driver.PutObject(ctx, bucket, "notes/", bytes.NewReader(nil), 0, "application/octet-stream", nil); err != nil {
-		t.Fatalf("PutObject folder marker failed: %v", err)
-	}
-
-	// 3. PutObject with x-amz-meta-* metadata
-	meta := map[string]string{
-		"mtime":             "1700000000.123",
-		"ctime":             "1699999000.456",
-		"modification_time": "1700000000123",
-	}
-	payload := []byte("# Vault Note\nHello GCS")
-	if _, err := driver.PutObject(ctx, bucket, "notes/hello.md", bytes.NewReader(payload), int64(len(payload)), "text/markdown", meta); err != nil {
-		t.Fatalf("PutObject failed: %v", err)
-	}
-
-	// 4. HeadObject & GetObject metadata round-trip
-	headInfo, err := driver.HeadObject(ctx, bucket, "notes/hello.md")
+	tok, err := auth.MintToken(authSecret, auth.Claims{
+		Sub: "alice",
+		Jti: "gcs-jti-1",
+		Iat: time.Now().Unix(),
+	})
 	if err != nil {
-		t.Fatalf("HeadObject failed: %v", err)
+		t.Fatalf("MintToken failed: %v", err)
 	}
-	for k, want := range meta {
-		if got := headInfo.Metadata[k]; got != want {
-			t.Fatalf("HeadObject metadata[%q] = %q, want %q", k, got, want)
+
+	// 1. Create vaults and list via delimiter="/" prefixes
+	createTestVault(t, apiTS.URL, tok, "default")
+	createTestVault(t, apiTS.URL, tok, "personal")
+
+	vaultResp := doV1Request(t, http.MethodGet, apiTS.URL+"/v1/vaults", tok, nil, nil)
+	var vaults api.ListVaultsResponse
+	if err := json.NewDecoder(vaultResp.Body).Decode(&vaults); err != nil {
+		vaultResp.Body.Close()
+		t.Fatalf("decode /v1/vaults failed: %v", err)
+	}
+	vaultResp.Body.Close()
+	if len(vaults.Vaults) != 2 || vaults.Vaults[0].ID != "default" || vaults.Vaults[1].ID != "personal" {
+		t.Fatalf("unexpected GCS vaults: %+v", vaults.Vaults)
+	}
+
+	// 2. Single-PUT with metadata, HEAD, GET, Range (206), List, Delete
+	payload := []byte("# GCS Vault Note\n0123456789ABCDEF")
+	putResp := doV1Request(t, http.MethodPut, apiTS.URL+"/v1/vaults/default/objects/content?key="+url.QueryEscape("notes/hello.md"),
+		tok, bytes.NewReader(payload), map[string]string{
+			"Content-Type":     "text/markdown",
+			"X-Myna-Mtime-Cli": "1733450000123",
+			"X-Myna-Ctime-Cli": "1733400000456",
+		})
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("GCS PUT status = %d, want 200", putResp.StatusCode)
+	}
+
+	// Verify tenant prefix isolation inside mockGCS
+	mockGCS.mu.RLock()
+	if _, ok := mockGCS.objects["tenants/alice/vaults/default/notes/hello.md"]; !ok {
+		mockGCS.mu.RUnlock()
+		t.Fatalf("expected object under tenants/alice/vaults/default/notes/hello.md")
+	}
+	mockGCS.mu.RUnlock()
+
+	headResp := doV1Request(t, http.MethodHead, apiTS.URL+"/v1/vaults/default/objects?key="+url.QueryEscape("notes/hello.md"), tok, nil, nil)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK || headResp.Header.Get("X-Myna-Mtime-Cli") != "1733450000123" {
+		t.Fatalf("GCS HEAD failed: status=%d mtime=%q", headResp.StatusCode, headResp.Header.Get("X-Myna-Mtime-Cli"))
+	}
+
+	// Range download -> 206 Partial Content
+	rangeResp := doV1Request(t, http.MethodGet, apiTS.URL+"/v1/vaults/default/objects/content?key="+url.QueryEscape("notes/hello.md"),
+		tok, nil, map[string]string{"Range": "bytes=17-26"})
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("GCS Range GET status = %d, want 206", rangeResp.StatusCode)
+	}
+	if string(rangeBody) != "0123456789" {
+		t.Fatalf("GCS Range GET body = %q, want %q", rangeBody, "0123456789")
+	}
+	expectedCR := fmt.Sprintf("bytes 17-26/%d", len(payload))
+	if got := rangeResp.Header.Get("Content-Range"); got != expectedCR {
+		t.Fatalf("GCS Content-Range = %q, want %q", got, expectedCR)
+	}
+
+	// List objects excludes .myna-vault and strips tenant/vault prefix
+	listResp := doV1Request(t, http.MethodGet, apiTS.URL+"/v1/vaults/default/objects", tok, nil, nil)
+	var objs api.ListObjectsResponse
+	_ = json.NewDecoder(listResp.Body).Decode(&objs)
+	listResp.Body.Close()
+	if len(objs.Objects) != 1 || objs.Objects[0].Key != "notes/hello.md" || objs.Objects[0].MTimeCli != 1733450000123 {
+		t.Fatalf("unexpected GCS list objects: %+v", objs.Objects)
+	}
+
+	// 3. Chunked upload -> GCS Compose + temp cleanup
+	upInit := doV1Request(t, http.MethodPost, apiTS.URL+"/v1/vaults/default/uploads", tok,
+		strings.NewReader(`{"key":"big.bin","contentType":"application/octet-stream","mtimeCli":1733450000999}`),
+		map[string]string{"Content-Type": "application/json"})
+	if upInit.StatusCode != http.StatusCreated {
+		upInit.Body.Close()
+		t.Fatalf("GCS POST /uploads status = %d", upInit.StatusCode)
+	}
+	var upRes api.CreateUploadResponse
+	_ = json.NewDecoder(upInit.Body).Decode(&upRes)
+	upInit.Body.Close()
+
+	p1 := make([]byte, 5*1024*1024)
+	p2 := make([]byte, 512*1024)
+	_, _ = rand.Read(p1)
+	_, _ = rand.Read(p2)
+
+	parts := make([]api.PartInfo, 2)
+	for i, data := range [][]byte{p1, p2} {
+		pr := doV1Request(t, http.MethodPut, fmt.Sprintf("%s/v1/vaults/default/uploads/%s/parts/%d", apiTS.URL, upRes.UploadID, i+1),
+			tok, bytes.NewReader(data), nil)
+		if pr.StatusCode != http.StatusOK {
+			pr.Body.Close()
+			t.Fatalf("GCS part %d status = %d", i+1, pr.StatusCode)
+		}
+		_ = json.NewDecoder(pr.Body).Decode(&parts[i])
+		pr.Body.Close()
+	}
+
+	compBytes, _ := json.Marshal(api.CompleteUploadRequest{Parts: parts})
+	compResp := doV1Request(t, http.MethodPost, fmt.Sprintf("%s/v1/vaults/default/uploads/%s/complete", apiTS.URL, upRes.UploadID),
+		tok, bytes.NewReader(compBytes), map[string]string{"Content-Type": "application/json"})
+	var compEntity api.ObjectEntity
+	_ = json.NewDecoder(compResp.Body).Decode(&compEntity)
+	compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK || compEntity.Key != "big.bin" || compEntity.MTimeCli != 1733450000999 {
+		t.Fatalf("GCS complete upload failed: status=%d entity=%+v", compResp.StatusCode, compEntity)
+	}
+
+	getBig := doV1Request(t, http.MethodGet, apiTS.URL+"/v1/vaults/default/objects/content?key=big.bin", tok, nil, nil)
+	bigData, _ := io.ReadAll(getBig.Body)
+	getBig.Body.Close()
+	if !bytes.Equal(bigData, append(p1, p2...)) {
+		t.Fatalf("GCS composed data mismatch: got %d bytes", len(bigData))
+	}
+
+	// Verify temp staged chunks under _uploads/ were cleaned up
+	mockGCS.mu.RLock()
+	for k := range mockGCS.objects {
+		if strings.HasPrefix(k, "_uploads/") {
+			mockGCS.mu.RUnlock()
+			t.Fatalf("staged GCS upload chunk was not cleaned up: %s", k)
 		}
 	}
+	mockGCS.mu.RUnlock()
 
-	rc, getInfo, err := driver.GetObject(ctx, bucket, "notes/hello.md")
-	if err != nil {
-		t.Fatalf("GetObject failed: %v", err)
-	}
-	gotBody, _ := io.ReadAll(rc)
-	_ = rc.Close()
-	if !bytes.Equal(gotBody, payload) {
-		t.Fatalf("GetObject body mismatch: got %q, want %q", gotBody, payload)
-	}
-	if getInfo.Metadata["mtime"] != meta["mtime"] {
-		t.Fatalf("GetObject mtime = %q, want %q", getInfo.Metadata["mtime"], meta["mtime"])
-	}
+	// 4. Abort chunked upload cleans up staged chunks
+	abortInit := doV1Request(t, http.MethodPost, apiTS.URL+"/v1/vaults/default/uploads", tok,
+		strings.NewReader(`{"key":"aborted.bin"}`), map[string]string{"Content-Type": "application/json"})
+	var abortRes api.CreateUploadResponse
+	_ = json.NewDecoder(abortInit.Body).Decode(&abortRes)
+	abortInit.Body.Close()
 
-	// 5. ListObjectsV2 pagination & ContinuationToken past end
-	page1, err := driver.ListObjectsV2(ctx, bucket, storage.ListObjectsOptions{MaxKeys: 1})
-	if err != nil || !page1.IsTruncated || len(page1.Objects) != 1 || page1.Objects[0].Key != "notes/" {
-		t.Fatalf("unexpected page1: %+v, err=%v", page1, err)
-	}
-	page2, err := driver.ListObjectsV2(ctx, bucket, storage.ListObjectsOptions{MaxKeys: 1, ContinuationToken: page1.NextContinuationToken})
-	if err != nil || page2.IsTruncated || len(page2.Objects) != 1 || page2.Objects[0].Key != "notes/hello.md" {
-		t.Fatalf("unexpected page2: %+v, err=%v", page2, err)
-	}
-	pastEnd, err := driver.ListObjectsV2(ctx, bucket, storage.ListObjectsOptions{MaxKeys: 10, ContinuationToken: "zzzz"})
-	if err != nil || len(pastEnd.Objects) != 0 || pastEnd.IsTruncated {
-		t.Fatalf("expected empty result past last key, got: %+v, err=%v", pastEnd, err)
+	ap := doV1Request(t, http.MethodPut, fmt.Sprintf("%s/v1/vaults/default/uploads/%s/parts/1", apiTS.URL, abortRes.UploadID),
+		tok, strings.NewReader("abort-chunk"), nil)
+	ap.Body.Close()
+	if ap.StatusCode != http.StatusOK {
+		t.Fatalf("GCS abort part status = %d", ap.StatusCode)
 	}
 
-	// 6. Multipart upload + Compose + temp part cleanup
-	uploadID, err := driver.CreateMultipartUpload(ctx, bucket, "big.bin", "application/octet-stream", map[string]string{"mtime": "12345"})
-	if err != nil {
-		t.Fatalf("CreateMultipartUpload failed: %v", err)
-	}
-	p1 := bytes.Repeat([]byte("X"), 1024)
-	p2 := bytes.Repeat([]byte("Y"), 512)
-	part1, err := driver.UploadPart(ctx, bucket, "big.bin", uploadID, 1, bytes.NewReader(p1), int64(len(p1)))
-	if err != nil {
-		t.Fatalf("UploadPart 1 failed: %v", err)
-	}
-	part2, err := driver.UploadPart(ctx, bucket, "big.bin", uploadID, 2, bytes.NewReader(p2), int64(len(p2)))
-	if err != nil {
-		t.Fatalf("UploadPart 2 failed: %v", err)
-	}
-	if _, err := driver.CompleteMultipartUpload(ctx, bucket, "big.bin", uploadID, []storage.PartInfo{*part2, *part1}); err != nil {
-		t.Fatalf("CompleteMultipartUpload failed: %v", err)
+	abortDel := doV1Request(t, http.MethodDelete, fmt.Sprintf("%s/v1/vaults/default/uploads/%s", apiTS.URL, abortRes.UploadID), tok, nil, nil)
+	abortDel.Body.Close()
+	if abortDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("GCS abort delete status = %d", abortDel.StatusCode)
 	}
 
-	rc2, mpInfo, err := driver.GetObject(ctx, bucket, "big.bin")
-	if err != nil {
-		t.Fatalf("GetObject after compose failed: %v", err)
-	}
-	mpData, _ := io.ReadAll(rc2)
-	_ = rc2.Close()
-	if !bytes.Equal(mpData, append(p1, p2...)) {
-		t.Fatalf("composed multipart data mismatch")
-	}
-	if mpInfo.Metadata["mtime"] != "12345" {
-		t.Fatalf("composed metadata mismatch: %+v", mpInfo.Metadata)
-	}
-
-	// Verify temp parts were cleaned up
-	mock.mu.RLock()
-	for k := range mock.objects {
-		if strings.HasPrefix(k, "_s3_multipart/") {
-			mock.mu.RUnlock()
-			t.Fatalf("temp multipart object not cleaned up: %s", k)
+	mockGCS.mu.RLock()
+	for k := range mockGCS.objects {
+		if strings.HasPrefix(k, "_uploads/") {
+			mockGCS.mu.RUnlock()
+			t.Fatalf("aborted GCS upload chunk was not cleaned up: %s", k)
 		}
 	}
-	mock.mu.RUnlock()
+	mockGCS.mu.RUnlock()
 
-	// 7. AbortMultipartUpload cleanup & idempotent DeleteObject
-	abortID, err := driver.CreateMultipartUpload(ctx, bucket, "aborted.bin", "application/octet-stream", nil)
-	if err != nil {
-		t.Fatalf("CreateMultipartUpload abort failed: %v", err)
-	}
-	if _, err := driver.UploadPart(ctx, bucket, "aborted.bin", abortID, 1, bytes.NewReader([]byte("tmp")), 3); err != nil {
-		t.Fatalf("UploadPart abort failed: %v", err)
-	}
-	if err := driver.AbortMultipartUpload(ctx, bucket, "aborted.bin", abortID); err != nil {
-		t.Fatalf("AbortMultipartUpload failed: %v", err)
-	}
-	if err := driver.DeleteObject(ctx, bucket, "notes/hello.md"); err != nil {
-		t.Fatalf("DeleteObject failed: %v", err)
-	}
-	if err := driver.DeleteObject(ctx, bucket, "notes/hello.md"); err != nil {
-		t.Fatalf("idempotent DeleteObject failed: %v", err)
+	// 5. Idempotent DELETE
+	d1 := doV1Request(t, http.MethodDelete, apiTS.URL+"/v1/vaults/default/objects?key="+url.QueryEscape("notes/hello.md"), tok, nil, nil)
+	d1.Body.Close()
+	d2 := doV1Request(t, http.MethodDelete, apiTS.URL+"/v1/vaults/default/objects?key="+url.QueryEscape("notes/hello.md"), tok, nil, nil)
+	d2.Body.Close()
+	if d1.StatusCode != http.StatusNoContent || d2.StatusCode != http.StatusNoContent {
+		t.Fatalf("GCS delete statuses = (%d, %d), want (204, 204)", d1.StatusCode, d2.StatusCode)
 	}
 }

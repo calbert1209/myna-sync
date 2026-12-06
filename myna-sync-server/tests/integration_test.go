@@ -4,426 +4,120 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
-
-	"s3-gateway/internal/server"
-	"s3-gateway/internal/storage"
+	"myna-sync-server/internal/api"
+	"myna-sync-server/internal/auth"
+	"myna-sync-server/internal/storage"
 )
 
-func setupTestServer(t *testing.T) (*httptest.Server, *s3.Client) {
+type testEnv struct {
+	server      *httptest.Server
+	store       *storage.LocalBlobStore
+	revocations *auth.RevocationChecker
+	authSecret  []byte
+	uploadSec   []byte
+}
+
+func setupV1TestServer(t *testing.T) *testEnv {
 	t.Helper()
-	tempDir, err := os.MkdirTemp("", "s3-test-*")
+	store, err := storage.NewLocalBlobStore(t.TempDir())
 	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	t.Cleanup(func() {
-		os.RemoveAll(tempDir)
-	})
-
-	driver, err := storage.NewLocalDriver(tempDir)
-	if err != nil {
-		t.Fatalf("Failed to create local driver: %v", err)
+		t.Fatalf("NewLocalBlobStore failed: %v", err)
 	}
 
-	auth := server.SigV4Config{
-		AccessKeyID:     "test-access-key",
-		SecretAccessKey: "test-secret-key",
+	authSecret := []byte("test-auth-secret-123456")
+	uploadSecret := []byte("test-upload-secret-789012")
+
+	reader := func(ctx context.Context, key string) ([]byte, error) {
+		rc, _, err := store.Get(ctx, key, nil)
+		if err != nil {
+			if errors.Is(err, storage.ErrBlobNotFound) {
+				return nil, auth.ErrNotFound
+			}
+			return nil, err
+		}
+		defer rc.Close()
+		return io.ReadAll(rc)
 	}
 
-	srv := server.NewServer(driver, auth)
-	ts := httptest.NewServer(srv)
+	revocations := auth.NewRevocationChecker(reader, 30*time.Second)
+	authenticator := auth.NewHMACAuthenticator(authSecret, revocations)
+	handler := api.NewRouter(store, authenticator, uploadSecret)
+
+	ts := httptest.NewServer(handler)
 	t.Cleanup(ts.Close)
 
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-access-key", "test-secret-key", "")),
-		config.WithRegion("us-east-1"),
-	)
-	if err != nil {
-		t.Fatalf("Failed to load AWS config: %v", err)
-	}
-
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(ts.URL)
-		o.UsePathStyle = true
-	})
-
-	return ts, client
-}
-
-func TestHeadBucketAndListObjects(t *testing.T) {
-	_, client := setupTestServer(t)
-	ctx := context.Background()
-	bucket := "my-vault-bucket"
-
-	// HeadBucket
-	_, err := client.HeadBucket(ctx, &s3.HeadBucketInput{
-		Bucket: aws.String(bucket),
-	})
-	if err != nil {
-		t.Fatalf("HeadBucket failed: %v", err)
-	}
-
-	// ListObjectsV2
-	listRes, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:  aws.String(bucket),
-		MaxKeys: aws.Int32(10),
-	})
-	if err != nil {
-		t.Fatalf("ListObjectsV2 failed: %v", err)
-	}
-	if listRes.KeyCount == nil {
-		t.Fatalf("Expected KeyCount non-nil")
+	return &testEnv{
+		server:      ts,
+		store:       store,
+		revocations: revocations,
+		authSecret:  authSecret,
+		uploadSec:   uploadSecret,
 	}
 }
 
-func TestCheckConnectCommonOps(t *testing.T) {
-	_, client := setupTestServer(t)
-	ctx := context.Background()
-	bucket := "test-bucket"
-
-	folderKey := "rs-test-folder-12345/"
-	fileKey := folderKey + "rs-test-file-67890.txt"
-
-	// 1. Mkdir (0-byte folder object)
-	_, err := client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        aws.String(bucket),
-		Key:           aws.String(folderKey),
-		Body:          bytes.NewReader([]byte{}),
-		ContentLength: aws.Int64(0),
+func (e *testEnv) mintToken(t *testing.T, userID, jti string, maxFileMB int64, exp int64) string {
+	t.Helper()
+	tok, err := auth.MintToken(e.authSecret, auth.Claims{
+		Sub:       userID,
+		Jti:       jti,
+		Iat:       time.Now().Unix(),
+		Exp:       exp,
+		MaxFileMB: maxFileMB,
 	})
 	if err != nil {
-		t.Fatalf("PutObject folder failed: %v", err)
+		t.Fatalf("MintToken failed: %v", err)
 	}
-
-	// 2. Write 100-byte file with metadata
-	payload1 := bytes.Repeat([]byte("A"), 100)
-	nowStr := fmt.Sprintf("%d", time.Now().UnixMilli())
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(fileKey),
-		Body:   bytes.NewReader(payload1),
-		Metadata: map[string]string{
-			"mtime":             nowStr,
-			"modification_time": nowStr,
-		},
-	})
-	if err != nil {
-		t.Fatalf("PutObject file failed: %v", err)
-	}
-
-	// 3. Overwrite with 200-byte file
-	payload2 := bytes.Repeat([]byte("B"), 200)
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(fileKey),
-		Body:   bytes.NewReader(payload2),
-	})
-	if err != nil {
-		t.Fatalf("Overwrite file failed: %v", err)
-	}
-
-	// 4. Download file & verify contents
-	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(fileKey),
-	})
-	if err != nil {
-		t.Fatalf("GetObject failed: %v", err)
-	}
-	defer getRes.Body.Close()
-
-	downloaded, err := io.ReadAll(getRes.Body)
-	if err != nil {
-		t.Fatalf("ReadFile body failed: %v", err)
-	}
-	if !bytes.Equal(downloaded, payload2) {
-		t.Fatalf("Downloaded payload mismatch")
-	}
-
-	// 5. Delete test file
-	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(fileKey),
-	})
-	if err != nil {
-		t.Fatalf("DeleteObject file failed: %v", err)
-	}
-
-	// 6. Delete test folder
-	_, err = client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(folderKey),
-	})
-	if err != nil {
-		t.Fatalf("DeleteObject folder failed: %v", err)
-	}
+	return tok
 }
 
-func TestMetadataPreservation(t *testing.T) {
-	_, client := setupTestServer(t)
-	ctx := context.Background()
-	bucket := "meta-bucket"
-	key := "notes/daily note.md"
-
-	expectedMeta := map[string]string{
-		"mtime":             "1700000000.123",
-		"ctime":             "1699999000.456",
-		"modification_time": "1700000000123",
-	}
-
-	_, err := client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:   aws.String(bucket),
-		Key:      aws.String(key),
-		Body:     strings.NewReader("# Daily Note"),
-		Metadata: expectedMeta,
-	})
+func doV1Request(t *testing.T, method, rawURL, token string, body io.Reader, headers map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, rawURL, body)
 	if err != nil {
-		t.Fatalf("PutObject failed: %v", err)
+		t.Fatalf("NewRequest %s %s failed: %v", method, rawURL, err)
 	}
-
-	headRes, err := client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		t.Fatalf("HeadObject failed: %v", err)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
-
-	for k, want := range expectedMeta {
-		if got := headRes.Metadata[k]; got != want {
-			t.Fatalf("HeadObject metadata[%q] = %q, want %q", k, got, want)
-		}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
-
-	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		t.Fatalf("GetObject failed: %v", err)
-	}
-	defer getRes.Body.Close()
-
-	for k, want := range expectedMeta {
-		if got := getRes.Metadata[k]; got != want {
-			t.Fatalf("GetObject metadata[%q] = %q, want %q", k, got, want)
-		}
-	}
-}
-
-func TestListObjectsV2Pagination(t *testing.T) {
-	_, client := setupTestServer(t)
-	ctx := context.Background()
-	bucket := "page-bucket"
-
-	keys := []string{"a.md", "b.md", "c.md", "d.md", "e.md"}
-	for _, k := range keys {
-		_, err := client.PutObject(ctx, &s3.PutObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(k),
-			Body:   strings.NewReader("content-" + k),
-		})
-		if err != nil {
-			t.Fatalf("PutObject %s failed: %v", k, err)
-		}
-	}
-
-	var gotKeys []string
-	var token *string
-	pages := 0
-	for {
-		pages++
-		res, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            aws.String(bucket),
-			MaxKeys:           aws.Int32(2),
-			ContinuationToken: token,
-		})
-		if err != nil {
-			t.Fatalf("ListObjectsV2 page %d failed: %v", pages, err)
-		}
-		for _, obj := range res.Contents {
-			gotKeys = append(gotKeys, *obj.Key)
-		}
-		if res.IsTruncated == nil || !*res.IsTruncated {
-			break
-		}
-		if res.NextContinuationToken == nil || *res.NextContinuationToken == "" {
-			t.Fatalf("expected NextContinuationToken when IsTruncated=true")
-		}
-		token = res.NextContinuationToken
-	}
-
-	if pages != 3 {
-		t.Fatalf("expected 3 pages, got %d", pages)
-	}
-	if strings.Join(gotKeys, ",") != strings.Join(keys, ",") {
-		t.Fatalf("paginated keys = %v, want %v", gotKeys, keys)
-	}
-}
-
-func TestCORSPreflight(t *testing.T) {
-	ts, _ := setupTestServer(t)
-
-	req, err := http.NewRequest(http.MethodOptions, ts.URL+"/vault-bucket/test.md", nil)
-	if err != nil {
-		t.Fatalf("NewRequest failed: %v", err)
-	}
-	req.Header.Set("Origin", "app://obsidian.md")
-	req.Header.Set("Access-Control-Request-Method", "PUT")
-	req.Header.Set("Access-Control-Request-Headers", "authorization,x-amz-date,x-amz-meta-mtime")
-
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("OPTIONS request failed: %v", err)
+		t.Fatalf("Do %s %s failed: %v", method, rawURL, err)
 	}
+	return resp
+}
+
+func createTestVault(t *testing.T, baseURL, token, vaultID string) {
+	t.Helper()
+	payload := fmt.Sprintf(`{"id":%q}`, vaultID)
+	resp := doV1Request(t, http.MethodPost, baseURL+"/v1/vaults", token, strings.NewReader(payload), map[string]string{
+		"Content-Type": "application/json",
+	})
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("OPTIONS status = %d, want 200", resp.StatusCode)
-	}
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "app://obsidian.md" {
-		t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, "app://obsidian.md")
-	}
-	if expose := resp.Header.Get("Access-Control-Expose-Headers"); !strings.Contains(expose, "ETag") || !strings.Contains(expose, "x-amz-meta-mtime") {
-		t.Fatalf("Access-Control-Expose-Headers missing expected headers: %q", expose)
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST /v1/vaults status = %d, body = %s", resp.StatusCode, b)
 	}
 }
 
-func TestMultipartUploadConcurrentGreaterThan5MB(t *testing.T) {
-	_, client := setupTestServer(t)
-	ctx := context.Background()
-	bucket := "mp-bucket"
-	key := "large-file.bin"
+func TestHealthEndpoint(t *testing.T) {
+	env := setupV1TestServer(t)
 
-	createRes, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		t.Fatalf("CreateMultipartUpload failed: %v", err)
-	}
-	uploadID := *createRes.UploadId
-
-	part1Data := make([]byte, 5*1024*1024)
-	part2Data := make([]byte, 1*1024*1024)
-	_, _ = rand.Read(part1Data)
-	_, _ = rand.Read(part2Data)
-
-	partsData := [][]byte{part1Data, part2Data}
-	completedParts := make([]types.CompletedPart, len(partsData))
-	errs := make([]error, len(partsData))
-
-	var wg sync.WaitGroup
-	for i, data := range partsData {
-		wg.Add(1)
-		go func(idx int, chunk []byte) {
-			defer wg.Done()
-			partNum := int32(idx + 1)
-			res, uploadErr := client.UploadPart(ctx, &s3.UploadPartInput{
-				Bucket:     aws.String(bucket),
-				Key:        aws.String(key),
-				UploadId:   aws.String(uploadID),
-				PartNumber: aws.Int32(partNum),
-				Body:       bytes.NewReader(chunk),
-			})
-			if uploadErr != nil {
-				errs[idx] = uploadErr
-				return
-			}
-			completedParts[idx] = types.CompletedPart{
-				PartNumber: aws.Int32(partNum),
-				ETag:       res.ETag,
-			}
-		}(i, data)
-	}
-	wg.Wait()
-
-	for i, uploadErr := range errs {
-		if uploadErr != nil {
-			t.Fatalf("UploadPart %d failed: %v", i+1, uploadErr)
-		}
-	}
-
-	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-		Bucket:   aws.String(bucket),
-		Key:      aws.String(key),
-		UploadId: aws.String(uploadID),
-		MultipartUpload: &types.CompletedMultipartUpload{
-			Parts: completedParts,
-		},
-	})
-	if err != nil {
-		t.Fatalf("CompleteMultipartUpload failed: %v", err)
-	}
-
-	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(bucket),
-		Key:    aws.String(key),
-	})
-	if err != nil {
-		t.Fatalf("GetObject after multipart failed: %v", err)
-	}
-	defer getRes.Body.Close()
-
-	gotData, err := io.ReadAll(getRes.Body)
-	if err != nil {
-		t.Fatalf("ReadAll failed: %v", err)
-	}
-
-	expectedData := append(part1Data, part2Data...)
-	if !bytes.Equal(gotData, expectedData) {
-		t.Fatalf("assembled multipart body mismatch: got %d bytes, want %d bytes", len(gotData), len(expectedData))
-	}
-}
-
-func TestInvalidSigV4Rejected(t *testing.T) {
-	ts, _ := setupTestServer(t)
-
-	cfg, err := config.LoadDefaultConfig(context.TODO(),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test-access-key", "wrong-secret", "")),
-		config.WithRegion("us-east-1"),
-	)
-	if err != nil {
-		t.Fatalf("LoadDefaultConfig failed: %v", err)
-	}
-	badClient := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(ts.URL)
-		o.UsePathStyle = true
-	})
-
-	_, err = badClient.HeadBucket(context.Background(), &s3.HeadBucketInput{
-		Bucket: aws.String("test-bucket"),
-	})
-	if err == nil {
-		t.Fatalf("expected HeadBucket with invalid signature to fail")
-	}
-
-	var respErr *smithyhttp.ResponseError
-	if !errors.As(err, &respErr) || respErr.HTTPStatusCode() != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden, got: %v", err)
-	}
-}
-
-func TestHealthzEndpoint(t *testing.T) {
-	ts, _ := setupTestServer(t)
-
-	resp, err := http.Get(ts.URL + "/_health")
+	resp, err := http.Get(env.server.URL + "/_health")
 	if err != nil {
 		t.Fatalf("GET /_health failed: %v", err)
 	}
@@ -432,103 +126,570 @@ func TestHealthzEndpoint(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /_health status = %d, want 200", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("ReadAll /_health failed: %v", err)
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode /_health failed: %v", err)
 	}
-	if !strings.Contains(string(body), `"status":"ok"`) {
-		t.Fatalf("unexpected /_health body: %q", string(body))
+	if body["status"] != "ok" {
+		t.Fatalf("unexpected /_health body: %+v", body)
 	}
 }
 
-func TestLiveE2E(t *testing.T) {
-	endpoint := os.Getenv("S3_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("S3_ENDPOINT not set; skipping live E2E test")
-	}
-	bucket := os.Getenv("S3_BUCKET")
-	if bucket == "" {
-		t.Fatalf("S3_BUCKET must be set when S3_ENDPOINT is set")
-	}
-	accessKey := os.Getenv("S3_ACCESS_KEY_ID")
-	if accessKey == "" {
-		accessKey = os.Getenv("AWS_ACCESS_KEY_ID")
-	}
-	secretKey := os.Getenv("S3_SECRET_ACCESS_KEY")
-	if secretKey == "" {
-		secretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
-	}
-	region := os.Getenv("AWS_REGION")
-	if region == "" {
-		region = os.Getenv("AWS_DEFAULT_REGION")
-	}
-	if region == "" {
-		region = "us-central1"
-	}
+func TestV1CORSPreflight(t *testing.T) {
+	env := setupV1TestServer(t)
 
-	cfg, err := config.LoadDefaultConfig(context.Background(),
-		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
-		config.WithRegion(region),
-	)
-	if err != nil {
-		t.Fatalf("LoadDefaultConfig failed: %v", err)
-	}
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
-		o.UsePathStyle = true
+	// Allowed Obsidian origin
+	resp := doV1Request(t, http.MethodOptions, env.server.URL+"/v1/vaults/default/objects", "", nil, map[string]string{
+		"Origin":                         "app://obsidian.md",
+		"Access-Control-Request-Method":  "PUT",
+		"Access-Control-Request-Headers": "Authorization, Content-Type, X-Myna-Mtime-Cli",
 	})
+	defer resp.Body.Close()
 
-	ctx := context.Background()
-	if _, err := client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(bucket)}); err != nil {
-		_, listErr := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(10)})
-		t.Fatalf("HeadBucket failed: %v (ListObjectsV2 diagnostic: %v)", err, listErr)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("OPTIONS status = %d, want 204", resp.StatusCode)
 	}
-	if _, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(10)}); err != nil {
-		t.Fatalf("ListObjectsV2 failed: %v", err)
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "app://obsidian.md" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, "app://obsidian.md")
 	}
-
-	key := fmt.Sprintf("rs-e2e-check-%d.txt", time.Now().Unix())
-	payload := []byte(fmt.Sprintf("obsidian-e2e-payload-%d\n", time.Now().Unix()))
-	meta := map[string]string{
-		"mtime":             "1700000000.123",
-		"ctime":             "1699999000.456",
-		"modification_time": "1700000000123",
+	expose := resp.Header.Get("Access-Control-Expose-Headers")
+	for _, want := range []string{"ETag", "Content-Range", "X-Myna-Mtime-Cli", "X-Myna-Ctime-Cli"} {
+		if !strings.Contains(expose, want) {
+			t.Fatalf("Access-Control-Expose-Headers missing %q: %q", want, expose)
+		}
 	}
 
-	if _, err := client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:   aws.String(bucket),
-		Key:      aws.String(key),
-		Body:     bytes.NewReader(payload),
-		Metadata: meta,
-	}); err != nil {
-		t.Fatalf("PutObject failed: %v", err)
+	// Disallowed origin does not receive Allow-Origin
+	badResp := doV1Request(t, http.MethodOptions, env.server.URL+"/v1/me", "", nil, map[string]string{
+		"Origin": "https://evil.example.com",
+	})
+	defer badResp.Body.Close()
+	if badResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("OPTIONS disallowed origin status = %d, want 204", badResp.StatusCode)
 	}
-	t.Cleanup(func() {
-		_, _ = client.DeleteObject(context.Background(), &s3.DeleteObjectInput{
-			Bucket: aws.String(bucket),
-			Key:    aws.String(key),
+	if got := badResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty Access-Control-Allow-Origin for disallowed origin, got %q", got)
+	}
+}
+
+func TestV1AuthRejectionExpiryAndRevocation(t *testing.T) {
+	env := setupV1TestServer(t)
+
+	// 1. Missing Authorization header
+	resp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/me", "", nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing auth status = %d, want 401", resp.StatusCode)
+	}
+
+	// 2. Wrong secret / invalid token
+	badTok, _ := auth.MintToken([]byte("wrong-secret"), auth.Claims{Sub: "alice", Jti: "bad-1", Iat: time.Now().Unix()})
+	resp = doV1Request(t, http.MethodGet, env.server.URL+"/v1/me", badTok, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid token status = %d, want 401", resp.StatusCode)
+	}
+
+	// 3. Expired token
+	expiredTok := env.mintToken(t, "alice", "exp-1", 0, time.Now().Add(-time.Minute).Unix())
+	resp = doV1Request(t, http.MethodGet, env.server.URL+"/v1/me", expiredTok, nil, nil)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expired token status = %d, want 401", resp.StatusCode)
+	}
+
+	// 4. Valid token -> 200, then revoke via _system/revoked.json -> 401
+	aliceTok := env.mintToken(t, "alice", "jti-revoke-1", 25, 0)
+	resp = doV1Request(t, http.MethodGet, env.server.URL+"/v1/me", aliceTok, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("valid GET /v1/me status = %d, want 200", resp.StatusCode)
+	}
+	var me api.MeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&me); err != nil {
+		resp.Body.Close()
+		t.Fatalf("decode /v1/me failed: %v", err)
+	}
+	resp.Body.Close()
+	if me.UserID != "alice" || me.MaxFileMB != 25 {
+		t.Fatalf("unexpected /v1/me response: %+v", me)
+	}
+
+	// Revoke via auth.RunTokenRevoke wired to LocalBlobStore
+	reader := func(ctx context.Context, key string) ([]byte, error) {
+		rc, _, err := env.store.Get(ctx, key, nil)
+		if err != nil {
+			if errors.Is(err, storage.ErrBlobNotFound) {
+				return nil, auth.ErrNotFound
+			}
+			return nil, err
+		}
+		defer rc.Close()
+		return io.ReadAll(rc)
+	}
+	writer := func(ctx context.Context, key string, data []byte) error {
+		_, err := env.store.Put(ctx, key, bytes.NewReader(data), int64(len(data)), "application/json", nil)
+		return err
+	}
+	var out bytes.Buffer
+	if err := auth.RunTokenRevoke(context.Background(), []string{"--jti", "jti-revoke-1"}, reader, writer, &out); err != nil {
+		t.Fatalf("RunTokenRevoke failed: %v", err)
+	}
+	env.revocations.Invalidate()
+
+	resp = doV1Request(t, http.MethodGet, env.server.URL+"/v1/me", aliceTok, nil, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token status = %d, want 401", resp.StatusCode)
+	}
+	var errEnv api.ErrorResponse
+	_ = json.NewDecoder(resp.Body).Decode(&errEnv)
+	if errEnv.Code != "token_revoked" {
+		t.Fatalf("revoked error code = %q, want %q", errEnv.Code, "token_revoked")
+	}
+}
+
+func TestV1VaultLifecycleAndHiddenMarker(t *testing.T) {
+	env := setupV1TestServer(t)
+	tok := env.mintToken(t, "alice", "alice-1", 0, 0)
+
+	// Empty list returns non-nil JSON array []
+	resp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults", tok, nil, nil)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/vaults status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(raw), `"vaults":[]`) {
+		t.Fatalf("expected non-nil empty vaults array, got: %s", raw)
+	}
+
+	// Invalid vault IDs rejected
+	for _, badID := range []string{"", "../bad", "a/b", "bad.vault", strings.Repeat("a", 65)} {
+		r := doV1Request(t, http.MethodPost, env.server.URL+"/v1/vaults", tok, strings.NewReader(fmt.Sprintf(`{"id":%q}`, badID)), map[string]string{
+			"Content-Type": "application/json",
 		})
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /v1/vaults with %q status = %d, want 400", badID, r.StatusCode)
+		}
+	}
+
+	// Create two vaults
+	createTestVault(t, env.server.URL, tok, "default")
+	createTestVault(t, env.server.URL, tok, "work_notes-2")
+
+	resp = doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults", tok, nil, nil)
+	defer resp.Body.Close()
+	var listResp api.ListVaultsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&listResp); err != nil {
+		t.Fatalf("decode /v1/vaults failed: %v", err)
+	}
+	if len(listResp.Vaults) != 2 || listResp.Vaults[0].ID != "default" || listResp.Vaults[1].ID != "work_notes-2" {
+		t.Fatalf("unexpected vaults: %+v", listResp.Vaults)
+	}
+	if _, err := time.Parse(time.RFC3339, listResp.Vaults[0].CreatedAt); err != nil {
+		t.Fatalf("invalid CreatedAt timestamp %q: %v", listResp.Vaults[0].CreatedAt, err)
+	}
+
+	// .myna-vault marker must not appear in GET /v1/vaults/{vaultId}/objects
+	objResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects", tok, nil, nil)
+	defer objResp.Body.Close()
+	var objs api.ListObjectsResponse
+	if err := json.NewDecoder(objResp.Body).Decode(&objs); err != nil {
+		t.Fatalf("decode objects failed: %v", err)
+	}
+	if len(objs.Objects) != 0 {
+		t.Fatalf("expected 0 objects (hidden .myna-vault marker), got %+v", objs.Objects)
+	}
+}
+
+func TestV1SinglePutHeadGetListDeleteAndMetadata(t *testing.T) {
+	env := setupV1TestServer(t)
+	tok := env.mintToken(t, "alice", "alice-2", 0, 0)
+	createTestVault(t, env.server.URL, tok, "default")
+
+	key := "notes/daily note.md"
+	escapedKey := url.QueryEscape(key)
+	payload := []byte("# Daily Note\nHello Myna Sync!")
+
+	putResp := doV1Request(t, http.MethodPut,
+		env.server.URL+"/v1/vaults/default/objects/content?key="+escapedKey,
+		tok,
+		bytes.NewReader(payload),
+		map[string]string{
+			"Content-Type":     "text/markdown",
+			"X-Myna-Mtime-Cli": "1733450000123",
+			"X-Myna-Ctime-Cli": "1733400000456",
+		},
+	)
+	defer putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(putResp.Body)
+		t.Fatalf("PUT status = %d, body = %s", putResp.StatusCode, b)
+	}
+	var putEntity api.ObjectEntity
+	if err := json.NewDecoder(putResp.Body).Decode(&putEntity); err != nil {
+		t.Fatalf("decode PUT response failed: %v", err)
+	}
+	if putEntity.Key != key || putEntity.Size != int64(len(payload)) || putEntity.MTimeCli != 1733450000123 || putEntity.CTimeCli != 1733400000456 || putEntity.ETag == "" || putEntity.MTimeSvr == 0 {
+		t.Fatalf("unexpected PUT entity: %+v", putEntity)
+	}
+
+	// HEAD verification
+	headResp := doV1Request(t, http.MethodHead, env.server.URL+"/v1/vaults/default/objects?key="+escapedKey, tok, nil, nil)
+	headResp.Body.Close()
+	if headResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD status = %d, want 200", headResp.StatusCode)
+	}
+	if got := headResp.Header.Get("X-Myna-Mtime-Cli"); got != "1733450000123" {
+		t.Fatalf("HEAD X-Myna-Mtime-Cli = %q, want 1733450000123", got)
+	}
+	if got := headResp.Header.Get("X-Myna-Ctime-Cli"); got != "1733400000456" {
+		t.Fatalf("HEAD X-Myna-Ctime-Cli = %q, want 1733400000456", got)
+	}
+	if got := headResp.Header.Get("ETag"); got != putEntity.ETag {
+		t.Fatalf("HEAD ETag = %q, want %q", got, putEntity.ETag)
+	}
+	if got := headResp.Header.Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("HEAD Accept-Ranges = %q, want bytes", got)
+	}
+
+	// GET content verification
+	getResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects/content?key="+escapedKey, tok, nil, nil)
+	gotBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET content status = %d, want 200", getResp.StatusCode)
+	}
+	if !bytes.Equal(gotBody, payload) {
+		t.Fatalf("GET body = %q, want %q", gotBody, payload)
+	}
+	if got := getResp.Header.Get("X-Myna-Mtime-Cli"); got != "1733450000123" {
+		t.Fatalf("GET X-Myna-Mtime-Cli = %q, want 1733450000123", got)
+	}
+
+	// List pagination & prefix filtering
+	for _, extraKey := range []string{"notes/a.md", "notes/b.md", "other/c.md"} {
+		r := doV1Request(t, http.MethodPut,
+			env.server.URL+"/v1/vaults/default/objects/content?key="+url.QueryEscape(extraKey),
+			tok, strings.NewReader("data-"+extraKey), nil)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("PUT %s status = %d", extraKey, r.StatusCode)
+		}
+	}
+
+	var pagedKeys []string
+	cursor := ""
+	pages := 0
+	for {
+		pages++
+		u := env.server.URL + "/v1/vaults/default/objects?prefix=notes/&limit=2"
+		if cursor != "" {
+			u += "&cursor=" + url.QueryEscape(cursor)
+		}
+		lr := doV1Request(t, http.MethodGet, u, tok, nil, nil)
+		var listRes api.ListObjectsResponse
+		if err := json.NewDecoder(lr.Body).Decode(&listRes); err != nil {
+			lr.Body.Close()
+			t.Fatalf("decode list page failed: %v", err)
+		}
+		lr.Body.Close()
+		for _, o := range listRes.Objects {
+			pagedKeys = append(pagedKeys, o.Key)
+		}
+		if !listRes.Truncated {
+			break
+		}
+		cursor = listRes.NextCursor
+	}
+	if pages != 2 || strings.Join(pagedKeys, ",") != "notes/a.md,notes/b.md,notes/daily note.md" {
+		t.Fatalf("unexpected paginated notes/: pages=%d keys=%v", pages, pagedKeys)
+	}
+
+	// DELETE & idempotent DELETE
+	delResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/default/objects?key="+escapedKey, tok, nil, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE status = %d, want 204", delResp.StatusCode)
+	}
+	delResp2 := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/default/objects?key="+escapedKey, tok, nil, nil)
+	delResp2.Body.Close()
+	if delResp2.StatusCode != http.StatusNoContent {
+		t.Fatalf("idempotent DELETE status = %d, want 204", delResp2.StatusCode)
+	}
+
+	headAfter := doV1Request(t, http.MethodHead, env.server.URL+"/v1/vaults/default/objects?key="+escapedKey, tok, nil, nil)
+	headAfter.Body.Close()
+	if headAfter.StatusCode != http.StatusNotFound {
+		t.Fatalf("HEAD after delete status = %d, want 404", headAfter.StatusCode)
+	}
+}
+
+func TestV1RangeDownloads(t *testing.T) {
+	env := setupV1TestServer(t)
+	tok := env.mintToken(t, "alice", "alice-range", 0, 0)
+	createTestVault(t, env.server.URL, tok, "default")
+
+	data := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	putResp := doV1Request(t, http.MethodPut, env.server.URL+"/v1/vaults/default/objects/content?key=range.bin", tok, bytes.NewReader(data), nil)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status = %d", putResp.StatusCode)
+	}
+
+	// Closed range
+	r1 := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects/content?key=range.bin", tok, nil, map[string]string{
+		"Range": "bytes=5-14",
 	})
-
-	headRes, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-	if err != nil {
-		t.Fatalf("HeadObject failed: %v", err)
+	b1, _ := io.ReadAll(r1.Body)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusPartialContent {
+		t.Fatalf("closed range status = %d, want 206", r1.StatusCode)
 	}
-	if headRes.Metadata["mtime"] != meta["mtime"] {
-		t.Fatalf("HeadObject mtime = %q, want %q", headRes.Metadata["mtime"], meta["mtime"])
+	if got := r1.Header.Get("Content-Range"); got != "bytes 5-14/36" {
+		t.Fatalf("Content-Range = %q, want %q", got, "bytes 5-14/36")
 	}
-
-	getRes, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-	if err != nil {
-		t.Fatalf("GetObject failed: %v", err)
-	}
-	got, err := io.ReadAll(getRes.Body)
-	_ = getRes.Body.Close()
-	if err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("GetObject payload mismatch: err=%v", err)
+	if string(b1) != "56789ABCDE" {
+		t.Fatalf("range body = %q, want %q", b1, "56789ABCDE")
 	}
 
-	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}); err != nil {
-		t.Fatalf("DeleteObject failed: %v", err)
+	// Open-ended range
+	r2 := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects/content?key=range.bin", tok, nil, map[string]string{
+		"Range": "bytes=30-",
+	})
+	b2, _ := io.ReadAll(r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusPartialContent || string(b2) != "UVWXYZ" {
+		t.Fatalf("open-ended range status=%d body=%q", r2.StatusCode, b2)
+	}
+
+	// Unsatisfiable range -> 416
+	r3 := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects/content?key=range.bin", tok, nil, map[string]string{
+		"Range": "bytes=100-200",
+	})
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("unsatisfiable range status = %d, want 416", r3.StatusCode)
+	}
+	if got := r3.Header.Get("Content-Range"); got != "bytes */36" {
+		t.Fatalf("416 Content-Range = %q, want %q", got, "bytes */36")
+	}
+
+	// Malformed range -> 400
+	r4 := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects/content?key=range.bin", tok, nil, map[string]string{
+		"Range": "items=0-5",
+	})
+	r4.Body.Close()
+	if r4.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed range status = %d, want 400", r4.StatusCode)
+	}
+}
+
+func TestV1CrossTenantIsolationAndPathTraversal(t *testing.T) {
+	env := setupV1TestServer(t)
+	aliceTok := env.mintToken(t, "alice", "alice-iso", 0, 0)
+	bobTok := env.mintToken(t, "bob", "bob-iso", 0, 0)
+
+	createTestVault(t, env.server.URL, aliceTok, "work")
+	putResp := doV1Request(t, http.MethodPut, env.server.URL+"/v1/vaults/work/objects/content?key=secret.md", aliceTok, strings.NewReader("alice-secret"), nil)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("alice PUT status = %d", putResp.StatusCode)
+	}
+
+	// Bob cannot see Alice's vault
+	vResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults", bobTok, nil, nil)
+	var vaults api.ListVaultsResponse
+	_ = json.NewDecoder(vResp.Body).Decode(&vaults)
+	vResp.Body.Close()
+	if len(vaults.Vaults) != 0 {
+		t.Fatalf("bob saw vaults %+v, want empty", vaults.Vaults)
+	}
+
+	// Bob cannot list, head, read, or delete Alice's object
+	lResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/work/objects", bobTok, nil, nil)
+	var bobObjs api.ListObjectsResponse
+	_ = json.NewDecoder(lResp.Body).Decode(&bobObjs)
+	lResp.Body.Close()
+	if len(bobObjs.Objects) != 0 {
+		t.Fatalf("bob saw alice objects: %+v", bobObjs.Objects)
+	}
+
+	hResp := doV1Request(t, http.MethodHead, env.server.URL+"/v1/vaults/work/objects?key=secret.md", bobTok, nil, nil)
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bob HEAD status = %d, want 404", hResp.StatusCode)
+	}
+
+	gResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/work/objects/content?key=secret.md", bobTok, nil, nil)
+	gResp.Body.Close()
+	if gResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bob GET status = %d, want 404", gResp.StatusCode)
+	}
+
+	dResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/work/objects?key=secret.md", bobTok, nil, nil)
+	dResp.Body.Close()
+
+	// Alice's object is still intact
+	aliceGet := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/work/objects/content?key=secret.md", aliceTok, nil, nil)
+	aliceBody, _ := io.ReadAll(aliceGet.Body)
+	aliceGet.Body.Close()
+	if aliceGet.StatusCode != http.StatusOK || string(aliceBody) != "alice-secret" {
+		t.Fatalf("alice object corrupted after bob delete: status=%d body=%q", aliceGet.StatusCode, aliceBody)
+	}
+
+	// Bob cannot use Alice's uploadId
+	upInit := doV1Request(t, http.MethodPost, env.server.URL+"/v1/vaults/work/uploads", aliceTok, strings.NewReader(`{"key":"big.bin"}`), map[string]string{
+		"Content-Type": "application/json",
+	})
+	var createUp api.CreateUploadResponse
+	_ = json.NewDecoder(upInit.Body).Decode(&createUp)
+	upInit.Body.Close()
+
+	bobPart := doV1Request(t, http.MethodPut, fmt.Sprintf("%s/v1/vaults/work/uploads/%s/parts/1", env.server.URL, createUp.UploadID), bobTok, strings.NewReader("hack"), nil)
+	bobPart.Body.Close()
+	if bobPart.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob using alice uploadId status = %d, want 403", bobPart.StatusCode)
+	}
+
+	// Path traversal and reserved key rejections
+	badKeys := []string{
+		"",
+		"../etc/passwd",
+		"notes/../../secret",
+		"/leading/slash.md",
+		"a//b.md",
+		"a\\b.md",
+		"_system/revoked.json",
+		"_uploads/x",
+		".myna-vault",
+	}
+	for _, k := range badKeys {
+		u := env.server.URL + "/v1/vaults/work/objects/content?key=" + url.QueryEscape(k)
+		r := doV1Request(t, http.MethodPut, u, aliceTok, strings.NewReader("x"), nil)
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PUT bad key %q status = %d, want 400", k, r.StatusCode)
+		}
+	}
+
+	badPrefix := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/work/objects?prefix="+url.QueryEscape("../other"), aliceTok, nil, nil)
+	badPrefix.Body.Close()
+	if badPrefix.StatusCode != http.StatusBadRequest {
+		t.Fatalf("GET objects bad prefix status = %d, want 400", badPrefix.StatusCode)
+	}
+}
+
+func TestV1ChunkedUploadAndMaxFileMB(t *testing.T) {
+	env := setupV1TestServer(t)
+	tok := env.mintToken(t, "alice", "alice-chunk", 0, 0)
+	createTestVault(t, env.server.URL, tok, "default")
+
+	// 1. Concurrent chunked upload > 5 MB
+	createResp := doV1Request(t, http.MethodPost, env.server.URL+"/v1/vaults/default/uploads", tok,
+		strings.NewReader(`{"key":"attachments/large.bin","contentType":"application/octet-stream","mtimeCli":1733450000111,"ctimeCli":1733400000222}`),
+		map[string]string{"Content-Type": "application/json"},
+	)
+	if createResp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(createResp.Body)
+		createResp.Body.Close()
+		t.Fatalf("POST /uploads status = %d, body = %s", createResp.StatusCode, b)
+	}
+	var upRes api.CreateUploadResponse
+	_ = json.NewDecoder(createResp.Body).Decode(&upRes)
+	createResp.Body.Close()
+
+	part1 := make([]byte, 5*1024*1024)
+	part2 := make([]byte, 1*1024*1024)
+	_, _ = rand.Read(part1)
+	_, _ = rand.Read(part2)
+
+	chunks := [][]byte{part1, part2}
+	partsOut := make([]api.PartInfo, len(chunks))
+	errs := make([]error, len(chunks))
+
+	var wg sync.WaitGroup
+	for i, chunk := range chunks {
+		wg.Add(1)
+		go func(idx int, data []byte) {
+			defer wg.Done()
+			partNum := idx + 1
+			u := fmt.Sprintf("%s/v1/vaults/default/uploads/%s/parts/%d", env.server.URL, upRes.UploadID, partNum)
+			resp := doV1Request(t, http.MethodPut, u, tok, bytes.NewReader(data), nil)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				b, _ := io.ReadAll(resp.Body)
+				errs[idx] = fmt.Errorf("part %d status %d: %s", partNum, resp.StatusCode, b)
+				return
+			}
+			var pi api.PartInfo
+			if err := json.NewDecoder(resp.Body).Decode(&pi); err != nil {
+				errs[idx] = err
+				return
+			}
+			partsOut[idx] = pi
+		}(i, chunk)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatalf("chunk upload failed: %v", err)
+		}
+	}
+
+	completeBody, _ := json.Marshal(api.CompleteUploadRequest{Parts: partsOut})
+	compResp := doV1Request(t, http.MethodPost, fmt.Sprintf("%s/v1/vaults/default/uploads/%s/complete", env.server.URL, upRes.UploadID), tok, bytes.NewReader(completeBody), map[string]string{
+		"Content-Type": "application/json",
+	})
+	defer compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(compResp.Body)
+		t.Fatalf("POST /complete status = %d, body = %s", compResp.StatusCode, b)
+	}
+	var entity api.ObjectEntity
+	if err := json.NewDecoder(compResp.Body).Decode(&entity); err != nil {
+		t.Fatalf("decode complete response failed: %v", err)
+	}
+	if entity.Key != "attachments/large.bin" || entity.Size != int64(len(part1)+len(part2)) || entity.MTimeCli != 1733450000111 || entity.CTimeCli != 1733400000222 {
+		t.Fatalf("unexpected completed entity: %+v", entity)
+	}
+
+	// Verify assembled bytes
+	getResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/default/objects/content?key="+url.QueryEscape("attachments/large.bin"), tok, nil, nil)
+	gotData, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	expected := append(part1, part2...)
+	if !bytes.Equal(gotData, expected) {
+		t.Fatalf("assembled payload mismatch: got %d bytes, want %d bytes", len(gotData), len(expected))
+	}
+
+	// 2. Abort chunked upload
+	abortInit := doV1Request(t, http.MethodPost, env.server.URL+"/v1/vaults/default/uploads", tok,
+		strings.NewReader(`{"key":"aborted.bin"}`), map[string]string{"Content-Type": "application/json"})
+	var abortRes api.CreateUploadResponse
+	_ = json.NewDecoder(abortInit.Body).Decode(&abortRes)
+	abortInit.Body.Close()
+
+	pResp := doV1Request(t, http.MethodPut, fmt.Sprintf("%s/v1/vaults/default/uploads/%s/parts/1", env.server.URL, abortRes.UploadID), tok, strings.NewReader("temp"), nil)
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK {
+		t.Fatalf("abort test part upload status = %d", pResp.StatusCode)
+	}
+
+	delUp := doV1Request(t, http.MethodDelete, fmt.Sprintf("%s/v1/vaults/default/uploads/%s", env.server.URL, abortRes.UploadID), tok, nil, nil)
+	delUp.Body.Close()
+	if delUp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /uploads status = %d, want 204", delUp.StatusCode)
+	}
+
+	// 3. MaxFileMB enforcement -> 413
+	limitedTok := env.mintToken(t, "alice", "alice-limit", 1, 0)
+	tooBig := make([]byte, 1*1024*1024+1)
+	overResp := doV1Request(t, http.MethodPut, env.server.URL+"/v1/vaults/default/objects/content?key=too-big.bin", limitedTok, bytes.NewReader(tooBig), nil)
+	overResp.Body.Close()
+	if overResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT exceeding MaxFileMB status = %d, want 413", overResp.StatusCode)
 	}
 }

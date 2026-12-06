@@ -1,4 +1,4 @@
-module s3-gateway
+module myna-sync-server
 
 go 1.22
 
