@@ -9,6 +9,8 @@ Welcome to **remotely-s**! This document provides operational context, codebase 
 `remotely-s` is a workspace containing sub-projects focused on cloud-synchronized Obsidian vault storage plugins and backend services.
 
 ### Directory Layout
+* `myna-sync-plugin/`: Cloud-agnostic Obsidian vault sync plugin (`manifest.json` ID `myna-sync`) built with TypeScript, `esbuild`, `mocha`, and `biome`.
+* `myna-sync-server/`: Stateless Go sync gateway (`BlobStore`: GCS, AWS S3, Local) exposing the `/v1` HTTP/JSON-and-binary sync API.
 * `remotely-save/`: Obsidian plugin supporting multi-backend cloud synchronization (AWS S3, WebDAV, Dropbox, OneDrive, Google Drive). Built with TypeScript, Node.js, `esbuild`/`webpack`, `jest`, and `biome`.
 * `remotely-sync/`: Variant/fork of the Obsidian sync plugin tailored for lightweight S3 storage synchronization.
 * `.agent/scratch/`: Directory for transient agent analysis notes, scratchpads, and uncommitted design specifications (ignored by version control).
@@ -32,6 +34,16 @@ Welcome to **remotely-s**! This document provides operational context, codebase 
 ---
 
 ## 3. Sub-Project Setup & Commands
+
+### `myna-sync-plugin`
+* **Install Dependencies**: `cd myna-sync-plugin && npm install`
+* **Build**: `npm run build` or `npm run dev`
+* **Test**: `npm run test`
+* **Linting / Formatting**: `npm run lint` or `npx biome check .`
+
+### `myna-sync-server`
+* **Vet & Test**: `cd myna-sync-server && go vet ./... && go test ./...`
+* **Build**: `go build -o myna-sync-server .`
 
 ### `remotely-save`
 * **Install Dependencies**: `cd remotely-save && npm install`

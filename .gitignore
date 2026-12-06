@@ -9,7 +9,7 @@ remotely-sync/
 *_scratch.md
 
 # Go build outputs
-s3-gateway/data/
-s3-gateway/s3-gateway
+myna-sync-server/data/
+myna-sync-server/myna-sync-server
 
 .env
