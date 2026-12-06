@@ -9,14 +9,13 @@ import {
   Plugin,
   TFolder,
   addIcon,
-  requireApiVersion,
   setIcon,
 } from "obsidian";
-import type {
-  MynaSyncPluginSettings,
-  SyncTriggerSourceType,
+import {
+  DEFAULT_REMOTE_CONFIG,
+  type MynaSyncPluginSettings,
+  type SyncTriggerSourceType,
 } from "./baseTypes";
-import { API_VER_ENSURE_REQURL_OK } from "./baseTypesObs";
 import {
   resolveRuntimeSecrets,
   sanitizeSettingsForSave,
@@ -25,7 +24,6 @@ import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { FakeFsEncrypt } from "./fsEncrypt";
 import { getClient } from "./fsGetter";
 import { FakeFsLocal } from "./fsLocal";
-import { DEFAULT_S3_CONFIG } from "./fsS3";
 import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
 import {
@@ -45,9 +43,9 @@ import { MynaSyncSettingTab } from "./settings";
 import { syncer } from "./sync";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
-  s3: DEFAULT_S3_CONFIG,
+  remote: DEFAULT_REMOTE_CONFIG,
   passwordSecretId: "",
-  serviceType: "s3",
+  serviceType: "myna",
   currLogLevel: "info",
   // vaultRandomID: "", // deprecated
   autoRunEveryMilliseconds: -1,
@@ -625,32 +623,27 @@ export class MynaSyncPlugin extends Plugin {
       await this.loadData()
     );
 
-    this.settings.serviceType = "s3";
+    this.settings.serviceType = "myna";
+    delete (this.settings as unknown as Record<string, unknown>).s3;
 
-    if (this.settings.s3 === undefined) {
-      this.settings.s3 = cloneDeep(DEFAULT_S3_CONFIG);
+    if (this.settings.remote === undefined || this.settings.remote === null) {
+      this.settings.remote = cloneDeep(DEFAULT_REMOTE_CONFIG);
     }
-    if (this.settings.s3.s3SecretAccessKeySecretId === undefined) {
-      this.settings.s3.s3SecretAccessKeySecretId = "";
+    if (this.settings.remote.endpointUrl === undefined) {
+      this.settings.remote.endpointUrl = DEFAULT_REMOTE_CONFIG.endpointUrl;
     }
-    delete this.settings.s3.s3SecretAccessKey;
+    if (this.settings.remote.authTokenSecretId === undefined) {
+      this.settings.remote.authTokenSecretId =
+        DEFAULT_REMOTE_CONFIG.authTokenSecretId;
+    }
+    if (this.settings.remote.vaultId === undefined) {
+      this.settings.remote.vaultId = DEFAULT_REMOTE_CONFIG.vaultId;
+    }
+    delete this.settings.remote.authToken;
     if (this.settings.passwordSecretId === undefined) {
       this.settings.passwordSecretId = "";
     }
     delete this.settings.password;
-    if (this.settings.s3.partsConcurrency === undefined) {
-      this.settings.s3.partsConcurrency = 20;
-    }
-    if (this.settings.s3.forcePathStyle === undefined) {
-      this.settings.s3.forcePathStyle = true;
-    }
-    if (this.settings.s3.remotePrefix === undefined) {
-      this.settings.s3.remotePrefix = "";
-    }
-    if (this.settings.s3.useAccurateMTime === undefined) {
-      // it causes money, so disable it by default
-      this.settings.s3.useAccurateMTime = false;
-    }
     if (this.settings.ignorePaths === undefined) {
       this.settings.ignorePaths = [];
     }
@@ -664,10 +657,6 @@ export class MynaSyncPlugin extends Plugin {
       this.settings.deleteToWhere = "system";
     }
     this.settings.logToDB = false; // deprecated as of 20240113
-
-    if (requireApiVersion(API_VER_ENSURE_REQURL_OK)) {
-      this.settings.s3.bypassCorsLocally = true; // deprecated as of 20240113
-    }
 
     if (this.settings.conflictAction === undefined) {
       this.settings.conflictAction = "keep_newer";

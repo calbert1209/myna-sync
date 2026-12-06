@@ -36,6 +36,7 @@ const obsidianStub = {
 };
 
 const FORBIDDEN_BACKEND_AND_PRO_KEYS = [
+  "s3",
   "webdav",
   "dropbox",
   "onedrive",
@@ -56,16 +57,11 @@ const FORBIDDEN_BACKEND_AND_PRO_KEYS = [
   "password",
 ] as const;
 
-const FORBIDDEN_S3_KEYS = [
-  "reverseProxyNoSignUrl",
-  "generateFolderObject",
-  "s3SecretAccessKey",
-] as const;
-
 describe("DEFAULT_SETTINGS tests", () => {
   let origLoad: (request: string, parent: unknown, isMain: boolean) => unknown;
   let DEFAULT_SETTINGS: MynaSyncPluginSettings;
-  let DEFAULT_S3_CONFIG: typeof import("../src/fsS3").DEFAULT_S3_CONFIG;
+  let DEFAULT_REMOTE_CONFIG: typeof import("../src/baseTypes").DEFAULT_REMOTE_CONFIG;
+  let MynaSyncPlugin: typeof import("../src/main").MynaSyncPlugin;
 
   before(() => {
     const mod = Module as unknown as {
@@ -79,8 +75,8 @@ describe("DEFAULT_SETTINGS tests", () => {
       return origLoad.call(this, request, parent, isMain);
     };
 
-    ({ DEFAULT_SETTINGS } = require("../src/main"));
-    ({ DEFAULT_S3_CONFIG } = require("../src/fsS3"));
+    ({ DEFAULT_SETTINGS, MynaSyncPlugin } = require("../src/main"));
+    ({ DEFAULT_REMOTE_CONFIG } = require("../src/baseTypes"));
   });
 
   after(() => {
@@ -90,19 +86,19 @@ describe("DEFAULT_SETTINGS tests", () => {
     mod._load = origLoad;
   });
 
-  it("should default serviceType to 's3'", () => {
-    assert.equal(DEFAULT_SETTINGS.serviceType, "s3");
+  it("should default serviceType to 'myna'", () => {
+    assert.equal(DEFAULT_SETTINGS.serviceType, "myna");
   });
 
-  it("should initialize s3 with DEFAULT_S3_CONFIG", () => {
-    assert.deepEqual(DEFAULT_SETTINGS.s3, DEFAULT_S3_CONFIG);
+  it("should initialize remote with DEFAULT_REMOTE_CONFIG", () => {
+    assert.deepEqual(DEFAULT_SETTINGS.remote, DEFAULT_REMOTE_CONFIG);
   });
 
   it("should default encryptionMethod to 'openssl-base64'", () => {
     assert.equal(DEFAULT_SETTINGS.encryptionMethod, "openssl-base64");
   });
 
-  it("should not contain any non-S3, pro/, or removed settings keys", () => {
+  it("should not contain any legacy s3, pro/, or removed settings keys", () => {
     for (const key of FORBIDDEN_BACKEND_AND_PRO_KEYS) {
       assert.equal(
         Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key),
@@ -110,15 +106,57 @@ describe("DEFAULT_SETTINGS tests", () => {
         `DEFAULT_SETTINGS should not contain key "${key}"`
       );
     }
-    for (const key of FORBIDDEN_S3_KEYS) {
-      assert.equal(
-        Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS.s3, key),
-        false,
-        `DEFAULT_SETTINGS.s3 should not contain key "${key}"`
-      );
-    }
-    assert.equal(DEFAULT_SETTINGS.s3.remotePrefix, "");
-    assert.equal(DEFAULT_SETTINGS.s3.s3SecretAccessKeySecretId, "");
+    assert.equal("s3" in DEFAULT_SETTINGS, false);
+    assert.equal("authToken" in DEFAULT_SETTINGS.remote, false);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        DEFAULT_SETTINGS.remote,
+        "authToken"
+      ),
+      false
+    );
+    assert.equal(DEFAULT_SETTINGS.remote.endpointUrl, "");
+    assert.equal(DEFAULT_SETTINGS.remote.authTokenSecretId, "");
+    assert.equal(DEFAULT_SETTINGS.remote.vaultId, "");
     assert.equal(DEFAULT_SETTINGS.passwordSecretId, "");
+  });
+
+  it("loadSettings should force serviceType='myna', default remote, strip authToken, and drop legacy s3", async () => {
+    let savedPayload: Record<string, unknown> | undefined;
+    const pluginMock = {
+      settings: undefined as unknown as MynaSyncPluginSettings,
+      loadData: async () => ({
+        serviceType: "s3",
+        s3: { s3Endpoint: "https://legacy.example.com", s3BucketName: "old" },
+        remote: {
+          endpointUrl: "https://sync.example.com",
+          authToken: "plaintext-token-to-strip",
+        },
+        password: "plaintext-password-to-strip",
+      }),
+      saveData: async (data: Record<string, unknown>) => {
+        savedPayload = data;
+      },
+      saveSettings: MynaSyncPlugin.prototype.saveSettings,
+    };
+
+    await MynaSyncPlugin.prototype.loadSettings.call(pluginMock);
+
+    assert.equal(pluginMock.settings.serviceType, "myna");
+    assert.equal("s3" in pluginMock.settings, false);
+    assert.equal("authToken" in pluginMock.settings.remote, false);
+    assert.equal("password" in pluginMock.settings, false);
+    assert.deepEqual(pluginMock.settings.remote, {
+      endpointUrl: "https://sync.example.com",
+      authTokenSecretId: "",
+      vaultId: "",
+    });
+    assert.ok(savedPayload !== undefined);
+    assert.equal("s3" in savedPayload!, false);
+    assert.equal("password" in savedPayload!, false);
+    assert.equal(
+      "authToken" in (savedPayload!.remote as Record<string, unknown>),
+      false
+    );
   });
 });

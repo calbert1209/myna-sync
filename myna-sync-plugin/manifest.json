@@ -3,7 +3,7 @@
   "name": "Myna Sync",
   "version": "0.1.0",
   "minAppVersion": "1.11.4",
-  "description": "Obsidian synchronization plugin focused exclusively on S3-compatible object storage.",
+  "description": "Cloud-agnostic Obsidian vault synchronization plugin via a Myna Sync server.",
   "author": "",
   "isDesktopOnly": false
 }

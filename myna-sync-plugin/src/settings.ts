@@ -1,4 +1,3 @@
-import { Eye, EyeOff, createElement } from "lucide";
 import {
   type App,
   type DropdownComponent,
@@ -10,20 +9,18 @@ import {
   SecretComponent,
   Setting,
   type TextComponent,
-  requireApiVersion,
 } from "obsidian";
-import type {
-  ConflictActionType,
-  MynaSyncPluginSettings,
-  S3Config,
-  S3PresetType,
-  SyncDirectionType,
-  SyncTriggerSourceType,
+import {
+  type ConflictActionType,
+  DEFAULT_REMOTE_CONFIG,
+  type MynaSyncPluginSettings,
+  type RemoteConfig,
+  type SyncDirectionType,
+  type SyncTriggerSourceType,
 } from "./baseTypes";
-import { API_VER_ENSURE_REQURL_OK, VALID_REQURL } from "./baseTypesObs";
 import { resolveRuntimeSecrets } from "./configPersist";
 import { getClient } from "./fsGetter";
-import { simpleTransRemotePrefix } from "./fsS3";
+import { FakeFsRemote } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
 import {
   type InternalDBs,
@@ -52,159 +49,150 @@ export interface MynaSyncPluginLike extends Plugin {
   getVaultBasePath(): string;
 }
 
-export interface S3PresetDefaults {
-  s3Endpoint: string;
-  s3Region: string;
-  forcePathStyle: boolean;
-}
-
-export const S3_PRESET_DEFAULTS: Record<
-  Exclude<S3PresetType, "custom">,
-  S3PresetDefaults
-> = {
-  aws: {
-    s3Endpoint: "https://s3.amazonaws.com",
-    s3Region: "us-east-1",
-    forcePathStyle: false,
-  },
-  r2: {
-    s3Endpoint: "https://<account-id>.r2.cloudflarestorage.com",
-    s3Region: "auto",
-    forcePathStyle: true,
-  },
-  b2: {
-    s3Endpoint: "https://s3.us-west-004.backblazeb2.com",
-    s3Region: "us-west-004",
-    forcePathStyle: false,
-  },
-  minio: {
-    s3Endpoint: "http://localhost:9000",
-    s3Region: "us-east-1",
-    forcePathStyle: true,
-  },
-};
+const VAULT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 
 /**
- * Return a new S3Config with sensible defaults for the selected provider preset.
- * For "custom", existing endpoint, region, and URL style values are preserved.
+ * Validate a remote vault slug (`1-64` ASCII letters, digits, `_`, or `-`).
  */
-export function applyS3Preset(s3: S3Config, preset: S3PresetType): S3Config {
-  if (preset === "custom") {
-    return {
-      ...s3,
-      preset: "custom",
-    };
-  }
-  const defaults = S3_PRESET_DEFAULTS[preset];
-  return {
-    ...s3,
-    ...defaults,
-    preset,
-  };
+export function isValidVaultId(id: string): boolean {
+  return VAULT_ID_PATTERN.test(id);
 }
 
-class ChangeS3RemotePrefixModal extends Modal {
+function ensureRemoteConfig(settings: MynaSyncPluginSettings): RemoteConfig {
+  if (!settings.remote) {
+    settings.remote = { ...DEFAULT_REMOTE_CONFIG };
+  }
+  return settings.remote;
+}
+
+function setVaultDropdownOptions(
+  dropdown: DropdownComponent,
+  vaultIds: string[],
+  selectedVaultId: string
+): void {
+  if (dropdown.selectEl) {
+    while (dropdown.selectEl.firstChild) {
+      dropdown.selectEl.removeChild(dropdown.selectEl.firstChild);
+    }
+  }
+  const uniqueIds = Array.from(
+    new Set(
+      [...vaultIds, selectedVaultId]
+        .map((v) => v.trim())
+        .filter((v) => v !== "")
+    )
+  );
+  if (uniqueIds.length === 0) {
+    uniqueIds.push("default");
+  }
+  for (const id of uniqueIds) {
+    dropdown.addOption(id, id);
+  }
+  dropdown.setValue(selectedVaultId || uniqueIds[0]);
+}
+
+export class CreateVaultModal extends Modal {
   readonly plugin: MynaSyncPluginLike;
-  readonly newRemotePrefix: string;
-  constructor(app: App, plugin: MynaSyncPluginLike, newRemotePrefix: string) {
+  readonly onCreated?: (vaultId: string) => void | Promise<void>;
+  private vaultIdInput = "";
+
+  constructor(
+    app: App,
+    plugin: MynaSyncPluginLike,
+    onCreated?: (vaultId: string) => void | Promise<void>
+  ) {
     super(app);
     this.plugin = plugin;
-    this.newRemotePrefix = newRemotePrefix;
+    this.onCreated = onCreated;
   }
 
-  onOpen() {
+  onOpen(): void {
     const { contentEl } = this;
-
     const t = (x: TransItemType, vars?: Record<string, string>) => {
       return this.plugin.i18n.t(x, vars);
     };
 
-    contentEl.createEl("h2", { text: t("modal_remoteprefix_s3_title") });
-    t("modal_remoteprefix_s3_shortdesc")
-      .split("\n")
-      .forEach((val) => {
-        contentEl.createEl("p", {
-          text: val,
-        });
-      });
+    contentEl.createEl("h2", { text: t("modal_createvault_title") });
 
-    contentEl.createEl("p", {
-      text: t("modal_remoteprefix_s3_tosave", { prefix: this.newRemotePrefix }),
+    const errorEl = contentEl.createEl("p", {
+      cls: "myna-sync-modal-error",
     });
 
-    if (
-      this.newRemotePrefix === "" ||
-      this.newRemotePrefix === this.app.vault.getName()
-    ) {
-      new Setting(contentEl)
-        .addButton((button) => {
-          button.setButtonText(t("modal_remoteprefix_s3_secondconfirm_empty"));
-          button.onClick(async () => {
-            this.plugin.settings.s3.remotePrefix = "";
-            await this.plugin.saveSettings();
-            new Notice(t("modal_remoteprefix_s3_notice"));
-            this.close();
+    new Setting(contentEl)
+      .setName(t("settings_remote_vault"))
+      .addText((text) => {
+        text
+          .setPlaceholder(t("modal_createvault_placeholder"))
+          .setValue(this.vaultIdInput)
+          .onChange((value) => {
+            this.vaultIdInput = value.trim();
+            if (errorEl && typeof errorEl.setText === "function") {
+              errorEl.setText("");
+            }
           });
-          button.setClass("remoteprefix-second-confirm");
-        })
-        .addButton((button) => {
-          button.setButtonText(t("goback"));
-          button.onClick(() => {
-            this.close();
-          });
+      });
+
+    new Setting(contentEl)
+      .addButton((button) => {
+        button.setButtonText(t("modal_createvault_submit"));
+        button.setCta();
+        button.onClick(async () => {
+          await this.submitCreate(errorEl);
         });
-    } else {
-      new Setting(contentEl)
-        .addButton((button) => {
-          button.setButtonText(t("modal_remoteprefix_s3_secondconfirm_change"));
-          button.onClick(async () => {
-            this.plugin.settings.s3.remotePrefix = this.newRemotePrefix;
-            await this.plugin.saveSettings();
-            new Notice(t("modal_remoteprefix_s3_notice"));
-            this.close();
-          });
-          button.setClass("remoteprefix-s3-second-confirm");
-        })
-        .addButton((button) => {
-          button.setButtonText(t("goback"));
-          button.onClick(() => {
-            this.close();
-          });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("goback"));
+        button.onClick(() => {
+          this.close();
         });
+      });
+  }
+
+  async submitCreate(errorEl?: HTMLElement): Promise<boolean> {
+    const t = (x: TransItemType, vars?: Record<string, string>) => {
+      return this.plugin.i18n.t(x, vars);
+    };
+    const candidate = this.vaultIdInput.trim();
+    if (!isValidVaultId(candidate)) {
+      const msg =
+        "Vault ID must be 1-64 characters using only letters, numbers, '-' or '_'.";
+      if (errorEl && typeof errorEl.setText === "function") {
+        errorEl.setText(msg);
+      }
+      new Notice(msg);
+      return false;
+    }
+
+    try {
+      const resolved = resolveRuntimeSecrets(
+        this.app.secretStorage,
+        this.plugin.settings
+      );
+      const remoteClient = new FakeFsRemote(ensureRemoteConfig(resolved));
+      const created = await remoteClient.createVault(candidate);
+      const createdId = created.id || candidate;
+      const remote = ensureRemoteConfig(this.plugin.settings);
+      remote.vaultId = createdId;
+      await this.plugin.saveSettings();
+      await this.onCreated?.(createdId);
+      this.close();
+      return true;
+    } catch (err) {
+      const errMsg = `${err}`;
+      if (errorEl && typeof errorEl.setText === "function") {
+        errorEl.setText(errMsg);
+      }
+      new Notice(t("settings_remote_connect_fail"));
+      new Notice(errMsg);
+      return false;
     }
   }
 
-  onClose() {
+  onClose(): void {
     const { contentEl } = this;
     contentEl.empty();
   }
 }
-
-const getEyesElements = () => {
-  const eyeEl = createElement(Eye);
-  const eyeOffEl = createElement(EyeOff);
-  return {
-    eye: eyeEl.outerHTML,
-    eyeOff: eyeOffEl.outerHTML,
-  };
-};
-
-export const wrapTextWithPasswordHide = (text: TextComponent) => {
-  const { eye, eyeOff } = getEyesElements();
-  const hider = text.inputEl.insertAdjacentElement("afterend", createSpan())!;
-  // the init type of hider is "hidden" === eyeOff === password
-  hider.innerHTML = eyeOff;
-  hider.addEventListener("click", () => {
-    const isText = text.inputEl.getAttribute("type") === "text";
-    hider.innerHTML = isText ? eyeOff : eye;
-    text.inputEl.setAttribute("type", isText ? "password" : "text");
-    text.inputEl.focus();
-  });
-
-  // the init type of text el is password
-  text.inputEl.setAttribute("type", "password");
-  return text;
-};
 
 export class MynaSyncSettingTab extends PluginSettingTab {
   readonly plugin: MynaSyncPluginLike;
@@ -224,152 +212,133 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       return this.plugin.i18n.t(x, vars);
     };
 
+    const remote = ensureRemoteConfig(this.plugin.settings);
+
     containerEl.createEl("h1", {
-      text: "Sync your vault to S3 compatible storage",
+      text: "Myna Sync",
     });
 
     //////////////////////////////////////////////////
-    // below for s3
+    // below for Myna Sync connection
     //////////////////////////////////////////////////
 
-    const s3Div = containerEl.createEl("div");
-    s3Div.createEl("h2", { text: t("settings_s3") });
+    const remoteDiv = containerEl.createEl("div");
+    remoteDiv.createEl("h2", { text: t("settings_remote") });
 
-    const s3LongDescDiv = s3Div.createEl("div", { cls: "settings-long-desc" });
+    const remoteLongDescDiv = remoteDiv.createEl("div", {
+      cls: "settings-long-desc",
+    });
+    remoteLongDescDiv.createEl("p", {
+      text: t("settings_remote_desc"),
+    });
 
-    if (!VALID_REQURL) {
-      s3LongDescDiv.createEl("p", {
-        text: t("settings_s3_cors"),
-      });
-    }
-
-    if (!VALID_REQURL) {
-      const s3LinksUl = s3LongDescDiv.createEl("ul");
-      s3LinksUl.createEl("li").createEl("a", {
-        href: "https://docs.aws.amazon.com/AmazonS3/latest/userguide/enabling-cors-examples.html",
-        text: t("settings_s3_prod3"),
-      });
-    }
-
-    let endpointText: TextComponent | undefined;
-    let regionText: TextComponent | undefined;
-    let urlStyleDropdown: DropdownComponent | undefined;
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_preset_name"))
-      .setDesc(t("settings_s3_preset_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("aws", t("settings_s3_preset_aws"));
-        dropdown.addOption("r2", t("settings_s3_preset_r2"));
-        dropdown.addOption("b2", t("settings_s3_preset_b2"));
-        dropdown.addOption("minio", t("settings_s3_preset_minio"));
-        dropdown.addOption("custom", t("settings_s3_preset_custom"));
-        dropdown
-          .setValue(this.plugin.settings.s3.preset ?? "custom")
-          .onChange(async (val) => {
-            const preset = val as S3PresetType;
-            const updated = applyS3Preset(this.plugin.settings.s3, preset);
-            this.plugin.settings.s3 = updated;
-            endpointText?.setValue(updated.s3Endpoint);
-            regionText?.setValue(updated.s3Region);
-            urlStyleDropdown?.setValue(
-              updated.forcePathStyle ? "pathStyle" : "virtualHostedStyle"
-            );
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_endpoint"))
-      .setDesc(t("settings_s3_endpoint"))
-      .addText((text) => {
-        endpointText = text;
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_endpoint"))
+      .setDesc(t("settings_remote_endpoint_desc"))
+      .addText((text) =>
         text
-          .setPlaceholder("")
-          .setValue(this.plugin.settings.s3.s3Endpoint)
+          .setPlaceholder("https://sync.example.com")
+          .setValue(remote.endpointUrl ?? "")
           .onChange(async (value) => {
-            this.plugin.settings.s3.s3Endpoint = value.trim();
+            ensureRemoteConfig(this.plugin.settings).endpointUrl = value.trim();
             await this.plugin.saveSettings();
-          });
-      });
+          })
+      );
 
-    new Setting(s3Div)
-      .setName(t("settings_s3_region"))
-      .setDesc(t("settings_s3_region_desc"))
-      .addText((text) => {
-        regionText = text;
-        text
-          .setPlaceholder("")
-          .setValue(`${this.plugin.settings.s3.s3Region}`)
-          .onChange(async (value) => {
-            this.plugin.settings.s3.s3Region = value.trim();
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_accesskeyid"))
-      .setDesc(t("settings_s3_accesskeyid_desc"))
-      .addText((text) => {
-        wrapTextWithPasswordHide(text);
-        text
-          .setPlaceholder("")
-          .setValue(`${this.plugin.settings.s3.s3AccessKeyID}`)
-          .onChange(async (value) => {
-            this.plugin.settings.s3.s3AccessKeyID = value.trim();
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(s3Div)
-      .setName(t("settings_s3_secretaccesskey"))
-      .setDesc(t("settings_s3_secretaccesskey_desc"))
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_token"))
+      .setDesc(t("settings_remote_token_desc"))
       .addComponent((el) =>
         new SecretComponent(this.app, el)
-          .setValue(this.plugin.settings.s3.s3SecretAccessKeySecretId ?? "")
+          .setValue(remote.authTokenSecretId ?? "")
           .onChange(async (value) => {
-            this.plugin.settings.s3.s3SecretAccessKeySecretId =
+            ensureRemoteConfig(this.plugin.settings).authTokenSecretId =
               value?.trim() ?? "";
             await this.plugin.saveSettings();
           })
       );
 
-    new Setting(s3Div)
-      .setName(t("settings_s3_bucketname"))
-      .setDesc(t("settings_s3_bucketname"))
-      .addText((text) =>
-        text
-          .setPlaceholder("")
-          .setValue(`${this.plugin.settings.s3.s3BucketName}`)
-          .onChange(async (value) => {
-            this.plugin.settings.s3.s3BucketName = value.trim();
-            await this.plugin.saveSettings();
-          })
-      );
+    let vaultDropdown: DropdownComponent | undefined;
+    let knownVaultIds: string[] = [];
+    const currentVaultId = remote.vaultId?.trim() || "default";
 
-    new Setting(s3Div)
-      .setName(t("settings_s3_urlstyle"))
-      .setDesc(t("settings_s3_urlstyle_desc"))
+    const refreshVaults = async (preferredVaultId?: string) => {
+      const resolved = resolveRuntimeSecrets(
+        this.app.secretStorage,
+        this.plugin.settings
+      );
+      const client = new FakeFsRemote(ensureRemoteConfig(resolved));
+      const vaults = await client.listVaults();
+      knownVaultIds = vaults.map((v) => v.id);
+
+      const targetRemote = ensureRemoteConfig(this.plugin.settings);
+      const existing = targetRemote.vaultId?.trim() ?? "";
+      let selected = preferredVaultId?.trim() || existing;
+      let autoSelected = false;
+
+      if (!selected) {
+        if (knownVaultIds.length > 0) {
+          selected = knownVaultIds.includes("default")
+            ? "default"
+            : knownVaultIds[0];
+          targetRemote.vaultId = selected;
+          autoSelected = true;
+        } else {
+          selected = "default";
+        }
+      }
+
+      if (vaultDropdown) {
+        setVaultDropdownOptions(vaultDropdown, knownVaultIds, selected);
+      }
+      if (autoSelected) {
+        await this.plugin.saveSettings();
+      }
+    };
+
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_vault"))
+      .setDesc(t("settings_remote_vault_desc"))
       .addDropdown((dropdown) => {
-        urlStyleDropdown = dropdown;
-        dropdown.addOption("pathStyle", "Path-Style (default)");
-        dropdown.addOption("virtualHostedStyle", "Virtual Hosted-Style");
-        dropdown
-          .setValue(
-            this.plugin.settings.s3.forcePathStyle ?? true
-              ? "pathStyle"
-              : "virtualHostedStyle"
-          )
-          .onChange(async (val: string) => {
-            this.plugin.settings.s3.forcePathStyle = val === "pathStyle";
-            await this.plugin.saveSettings();
-          });
+        vaultDropdown = dropdown;
+        setVaultDropdownOptions(dropdown, knownVaultIds, currentVaultId);
+        dropdown.onChange(async (val) => {
+          ensureRemoteConfig(this.plugin.settings).vaultId = val.trim();
+          await this.plugin.saveSettings();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("settings_remote_vault_refresh"));
+        button.onClick(async () => {
+          try {
+            await refreshVaults();
+          } catch (err) {
+            new Notice(t("settings_remote_connect_fail"));
+            new Notice(`${err}`);
+          }
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText(t("settings_remote_vault_create"));
+        button.onClick(() => {
+          new CreateVaultModal(this.app, this.plugin, async (createdId) => {
+            knownVaultIds = Array.from(new Set([...knownVaultIds, createdId]));
+            if (vaultDropdown) {
+              setVaultDropdownOptions(vaultDropdown, knownVaultIds, createdId);
+            }
+            try {
+              await refreshVaults(createdId);
+            } catch {
+              // Dropdown already reflects the newly created vault ID.
+            }
+          }).open();
+        });
       });
 
-    new Setting(s3Div)
+    new Setting(remoteDiv)
       .setName(t("settings_checkonnectivity"))
       .setDesc(t("settings_checkonnectivity_desc"))
-      .addButton(async (button) => {
+      .addButton((button) => {
         button.setButtonText(t("settings_checkonnectivity_button"));
         button.onClick(async () => {
           new Notice(t("settings_checkonnectivity_checking"));
@@ -388,13 +357,15 @@ export class MynaSyncSettingTab extends PluginSettingTab {
               errors.msg = `${err}`;
             });
             if (res) {
-              new Notice(t("settings_s3_connect_succ"));
+              new Notice(t("settings_remote_connect_succ"));
             } else {
-              new Notice(t("settings_s3_connect_fail"));
-              new Notice(errors.msg);
+              new Notice(t("settings_remote_connect_fail"));
+              if (errors.msg) {
+                new Notice(errors.msg);
+              }
             }
           } catch (err) {
-            new Notice(t("settings_s3_connect_fail"));
+            new Notice(t("settings_remote_connect_fail"));
             new Notice(`${err}`);
           }
         });
@@ -542,98 +513,6 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     //////////////////////////////////////////////////
 
     const advDiv = createCollapsibleSection(containerEl, t("settings_adv"));
-
-    let newS3RemotePrefix = this.plugin.settings.s3.remotePrefix || "";
-    new Setting(advDiv)
-      .setName(t("settings_remoteprefix_s3"))
-      .setDesc(t("settings_remoteprefix_s3_desc"))
-      .addText((text) =>
-        text
-          .setPlaceholder("")
-          .setValue(newS3RemotePrefix)
-          .onChange((value) => {
-            newS3RemotePrefix = simpleTransRemotePrefix(value.trim());
-          })
-      )
-      .addButton((button) => {
-        button.setButtonText(t("confirm"));
-        button.onClick(() => {
-          new ChangeS3RemotePrefixModal(
-            this.app,
-            this.plugin,
-            simpleTransRemotePrefix(newS3RemotePrefix.trim())
-          ).open();
-        });
-      });
-
-    new Setting(advDiv)
-      .setName(t("settings_s3_parts"))
-      .setDesc(t("settings_s3_parts_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("1", "1");
-        dropdown.addOption("2", "2");
-        dropdown.addOption("3", "3");
-        dropdown.addOption("5", "5");
-        dropdown.addOption("10", "10");
-        dropdown.addOption("15", "15");
-        dropdown.addOption("20", "20 (default)");
-
-        dropdown
-          .setValue(`${this.plugin.settings.s3.partsConcurrency ?? 20}`)
-          .onChange(async (val) => {
-            const realVal = Number.parseInt(val);
-            this.plugin.settings.s3.partsConcurrency = realVal;
-            await this.plugin.saveSettings();
-          });
-      });
-
-    new Setting(advDiv)
-      .setName(t("settings_s3_accuratemtime"))
-      .setDesc(t("settings_s3_accuratemtime_desc"))
-      .addDropdown((dropdown) => {
-        dropdown
-          .addOption("disable", t("disable"))
-          .addOption("enable", t("enable"));
-
-        dropdown
-          .setValue(
-            `${this.plugin.settings.s3.useAccurateMTime ? "enable" : "disable"}`
-          )
-          .onChange(async (val) => {
-            if (val === "enable") {
-              this.plugin.settings.s3.useAccurateMTime = true;
-            } else {
-              this.plugin.settings.s3.useAccurateMTime = false;
-            }
-            await this.plugin.saveSettings();
-          });
-      });
-
-    if (VALID_REQURL && !requireApiVersion(API_VER_ENSURE_REQURL_OK)) {
-      new Setting(advDiv)
-        .setName(t("settings_s3_bypasscorslocally"))
-        .setDesc(t("settings_s3_bypasscorslocally_desc"))
-        .addDropdown((dropdown) => {
-          dropdown
-            .addOption("disable", t("disable"))
-            .addOption("enable", t("enable"));
-
-          dropdown
-            .setValue(
-              `${
-                this.plugin.settings.s3.bypassCorsLocally ? "enable" : "disable"
-              }`
-            )
-            .onChange(async (value) => {
-              if (value === "enable") {
-                this.plugin.settings.s3.bypassCorsLocally = true;
-              } else {
-                this.plugin.settings.s3.bypassCorsLocally = false;
-              }
-              await this.plugin.saveSettings();
-            });
-        });
-    }
 
     new Setting(advDiv)
       .setName(t("settings_skiplargefiles"))
@@ -870,7 +749,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       new Setting(advDiv)
         .setName(t("settings_enablemobilestatusbar"))
         .setDesc(t("settings_enablemobilestatusbar_desc"))
-        .addDropdown(async (dropdown) => {
+        .addDropdown((dropdown) => {
           dropdown
             .addOption("enable", t("enable"))
             .addOption("disable", t("disable"));
@@ -911,7 +790,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(debugDiv)
       .setName(t("settings_debuglevel"))
       .setDesc(t("settings_debuglevel_desc"))
-      .addDropdown(async (dropdown) => {
+      .addDropdown((dropdown) => {
         dropdown.addOption("info", "info");
         dropdown.addOption("debug", "debug");
         dropdown
@@ -926,7 +805,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(debugDiv)
       .setName(t("settings_delprevsync"))
       .setDesc(t("settings_delprevsync_desc"))
-      .addButton(async (button) => {
+      .addButton((button) => {
         button.setButtonText(t("settings_delprevsync_button"));
         button.onClick(async () => {
           await clearAllPrevSyncRecordByVault(
@@ -940,7 +819,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(debugDiv)
       .setName(t("settings_resetcache"))
       .setDesc(t("settings_resetcache_desc"))
-      .addButton(async (button) => {
+      .addButton((button) => {
         button.setButtonText(t("settings_resetcache_button"));
         button.onClick(async () => {
           await destroyDBs();

@@ -24,7 +24,7 @@ const nodeUrlShimPlugin = {
       namespace: "node-url-shim",
     }));
     build.onLoad({ filter: /.*/, namespace: "node-url-shim" }, () => ({
-      contents: `export * from "url/"; export function fileURLToPath(u) { return typeof u === "string" ? u.replace(/^file:\\/\\//, "") : String(u); }`,
+      contents: `export function fileURLToPath(u) { return typeof u === "string" ? u.replace(/^file:\\/\\//, "") : String(u); }`,
       loader: "js",
       resolveDir: process.cwd(),
     }));
@@ -53,10 +53,6 @@ esbuild
     ],
     alias: {
       path: "path-browserify",
-      stream: "stream-browserify",
-      crypto: "crypto-browserify",
-      url: "url/",
-      util: "util",
     },
     inject: ["./esbuild.injecthelper.mjs"],
     format: "cjs",
