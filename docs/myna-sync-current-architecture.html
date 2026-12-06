@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Myna Sync — Current Architecture (As-Is)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --inner-bg: #f1f5f9;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --fg: #0f172a;
+      --muted: #475569;
+      --chart-1: #2563eb;
+      --chart-2: #7c3aed;
+      --chart-3: #0d9488;
+      --warning: #d97706;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --card: #1e293b;
+        --inner-bg: #0f172a;
+        --border: #334155;
+        --card-border: #334155;
+        --fg: #f8fafc;
+        --muted: #94a3b8;
+        --chart-1: #60a5fa;
+        --chart-2: #a78bfa;
+        --chart-3: #2dd4bf;
+        --warning: #fbbf24;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 980px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--card-border);
+      font-size: 13px;
+    }
+    .title-group { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .title { font-weight: 700; font-size: 15px; }
+    .subtitle { color: var(--muted); }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--warning);
+      color: var(--warning);
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+      padding: 12px 0;
+    }
+    svg {
+      width: 100%;
+      min-width: 720px;
+      height: auto;
+      display: block;
+      user-select: none;
+    }
+    .clickable { cursor: pointer; }
+    .detail {
+      padding-top: 10px;
+      border-top: 1px solid var(--card-border);
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title-group">
+        <span class="title">Current Architecture (As-Is)</span>
+        <span class="subtitle">myna-sync + s3-gateway</span>
+      </div>
+      <span class="badge">S3 Wire Protocol Coupling</span>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 920 320" role="img" aria-label="Current As-Is Architecture Diagram">
+        <defs>
+          <marker id="arrow-curr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted)" />
+          </marker>
+        </defs>
+
+        <!-- Column 1: Client Plugin -->
+        <g class="clickable" onclick="showDetail('client')">
+          <rect x="10" y="8" width="245" height="302" rx="10" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.5" />
+          <text x="24" y="31" font-size="13" font-weight="700" fill="var(--fg)">Obsidian Plugin (myna-sync/)</text>
+
+          <rect x="22" y="44" width="221" height="58" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="32" y="63" font-size="12" font-weight="600" fill="var(--chart-1)">6 User Settings Required</text>
+          <text x="32" y="80" font-size="12" fill="var(--muted)">Endpoint, Bucket, Region, PathStyle</text>
+          <text x="32" y="95" font-size="12" fill="var(--muted)">Access Key ID + Secret Access Key</text>
+
+          <rect x="22" y="112" width="221" height="62" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="32" y="131" font-size="12" font-weight="600" fill="var(--fg)">Sync &amp; Encryption Core</text>
+          <text x="32" y="148" font-size="12" fill="var(--muted)">sync.ts + localdb.ts (myna-sync-db)</text>
+          <text x="32" y="164" font-size="12" fill="var(--muted)">FakeFsEncrypt (OpenSSL E2EE)</text>
+
+          <rect x="22" y="184" width="221" height="114" rx="6" fill="var(--inner-bg)" stroke="var(--warning)" stroke-width="1.2" />
+          <text x="32" y="203" font-size="12" font-weight="600" fill="var(--warning)">FakeFsS3 (fsS3.ts)</text>
+          <text x="32" y="221" font-size="12" fill="var(--muted)">@aws-sdk/client-s3 + lib-storage</text>
+          <text x="32" y="238" font-size="12" fill="var(--muted)">ObsHttpHandler (requestUrl)</text>
+          <text x="32" y="255" font-size="12" fill="var(--muted)">N+1 HeadObject if accurate mtime</text>
+          <text x="32" y="272" font-size="12" fill="var(--muted)">5MB multipart; rename unimplemented</text>
+          <text x="32" y="289" font-size="12" fill="var(--muted)">Browser polyfills (crypto, stream)</text>
+        </g>
+
+        <!-- Connector 1: Client -> Server -->
+        <g class="clickable" onclick="showDetail('wire')">
+          <line x1="257" y1="146" x2="344" y2="146" stroke="var(--muted)" stroke-width="1.6" marker-end="url(#arrow-curr)" marker-start="url(#arrow-curr)" />
+          <text x="301" y="114" font-size="12" font-weight="600" text-anchor="middle" fill="var(--warning)">S3 REST XML</text>
+          <text x="301" y="131" font-size="12" text-anchor="middle" fill="var(--muted)">SigV4 HMAC</text>
+          <text x="301" y="167" font-size="12" text-anchor="middle" fill="var(--muted)">ListV2 + Head</text>
+          <text x="301" y="183" font-size="12" text-anchor="middle" fill="var(--muted)">+ Multipart</text>
+        </g>
+
+        <!-- Column 2: Backend Server -->
+        <g class="clickable" onclick="showDetail('server')">
+          <rect x="348" y="8" width="256" height="302" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+          <text x="362" y="31" font-size="13" font-weight="700" fill="var(--fg)">s3-gateway (Cloud Run Go)</text>
+
+          <rect x="360" y="44" width="232" height="66" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="370" y="63" font-size="12" font-weight="600" fill="var(--chart-2)">ValidateSigV4 (sigv4.go)</text>
+          <text x="370" y="80" font-size="12" fill="var(--muted)">Single global keypair + ±15m skew</text>
+          <text x="370" y="96" font-size="12" fill="var(--muted)">No multi-user tenant isolation</text>
+
+          <rect x="360" y="120" width="232" height="86" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="370" y="139" font-size="12" font-weight="600" fill="var(--fg)">S3 Emulation Router (router.go)</text>
+          <text x="370" y="156" font-size="12" fill="var(--muted)">Path-style /&lt;bucket&gt;/&lt;key&gt; + CORS</text>
+          <text x="370" y="173" font-size="12" fill="var(--muted)">XML ListV2, Put/Get/Head/Delete</text>
+          <text x="370" y="190" font-size="12" fill="var(--warning)">In-memory g.uploads map (single pod)</text>
+
+          <rect x="360" y="216" width="232" height="82" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="370" y="235" font-size="12" font-weight="600" fill="var(--fg)">StorageDriver (storage.go)</text>
+          <text x="370" y="252" font-size="12" fill="var(--muted)">Bucket arg leaked into interface</text>
+          <text x="370" y="269" font-size="12" fill="var(--muted)">GCSDriver (bkt.Objects, Compose)</text>
+          <text x="370" y="286" font-size="12" fill="var(--muted)">LocalDriver (local dev disk)</text>
+        </g>
+
+        <!-- Connector 2: Server -> Storage -->
+        <g class="clickable" onclick="showDetail('storage')">
+          <line x1="606" y1="146" x2="686" y2="146" stroke="var(--muted)" stroke-width="1.6" marker-end="url(#arrow-curr)" marker-start="url(#arrow-curr)" />
+          <text x="646" y="118" font-size="12" font-weight="600" text-anchor="middle" fill="var(--chart-3)">Native SDK</text>
+          <text x="646" y="134" font-size="12" text-anchor="middle" fill="var(--muted)">GCS API</text>
+          <text x="646" y="168" font-size="12" text-anchor="middle" fill="var(--muted)">ComposerFrom</text>
+        </g>
+
+        <!-- Column 3: Storage -->
+        <g class="clickable" onclick="showDetail('storage')">
+          <rect x="690" y="8" width="220" height="302" rx="10" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.5" />
+          <text x="704" y="31" font-size="13" font-weight="700" fill="var(--fg)">GCP Cloud Storage</text>
+
+          <rect x="702" y="44" width="196" height="122" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="712" y="63" font-size="12" font-weight="600" fill="var(--chart-3)">Single Shared Bucket</text>
+          <text x="712" y="81" font-size="12" fill="var(--muted)">GCS_BUCKET_NAME</text>
+          <text x="712" y="98" font-size="12" fill="var(--muted)">Keys: client remotePrefix/...</text>
+          <text x="712" y="115" font-size="12" fill="var(--muted)">Custom meta: mtime &amp; ctime</text>
+          <text x="712" y="132" font-size="12" fill="var(--muted)">attrs.Metadata in 1 list pass</text>
+          <text x="712" y="149" font-size="12" fill="var(--muted)">/_health probe unauthenticated</text>
+
+          <rect x="702" y="176" width="196" height="122" rx="6" fill="var(--inner-bg)" stroke="var(--card-border)" stroke-width="1" />
+          <text x="712" y="195" font-size="12" font-weight="600" fill="var(--fg)">Limitations</text>
+          <text x="712" y="213" font-size="12" fill="var(--muted)">Temp: _s3_multipart/&lt;id&gt;/</text>
+          <text x="712" y="230" font-size="12" fill="var(--muted)">No per-user quota/isolation</text>
+          <text x="712" y="247" font-size="12" fill="var(--muted)">No multi-cloud S3Driver yet</text>
+          <text x="712" y="264" font-size="12" fill="var(--muted)">No standard Object Versioning</text>
+          <text x="712" y="281" font-size="12" fill="var(--muted)">256Mi RAM / maxScale 5</text>
+        </g>
+      </svg>
+    </div>
+
+    <div id="detail" class="detail">
+      Click any component to inspect its role in the current S3-emulating setup.
+    </div>
+  </div>
+
+  <script>
+    const notes = {
+      client: "Client (myna-sync/): Bundles @aws-sdk/client-s3 + @aws-sdk/lib-storage inside FakeFsS3 and requires 6 S3 settings from the user.",
+      wire: "Wire Protocol: Emulates AWS S3 XML + SigV4 over HTTPS; accurate client mtime triggers N+1 HeadObject calls on S3-style walks.",
+      server: "Server (s3-gateway/): Translates S3 REST calls via a single global S3 keypair and keeps multipart sessions in an in-memory map (g.uploads).",
+      storage: "Storage (GCS): Stores vault objects under client-supplied prefixes in one GCS_BUCKET_NAME without tenant namespaces or multi-cloud drivers."
+    };
+    function showDetail(key) {
+      document.getElementById("detail").textContent = notes[key] || "";
+    }
+  </script>
+</body>
+</html>
