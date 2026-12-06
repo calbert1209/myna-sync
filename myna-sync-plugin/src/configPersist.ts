@@ -1,9 +1,34 @@
 import cloneDeep from "lodash/cloneDeep";
-import type { MynaSyncPluginSettings } from "./baseTypes";
+import {
+  DEFAULT_REMOTE_CONFIG,
+  type MynaSyncPluginSettings,
+} from "./baseTypes";
 
 export interface SecretStorageLike {
   getSecret(id: string): string | null;
 }
+
+/**
+ * Resolve a single SecretStorage reference or fall back to an existing/empty value.
+ */
+const resolveSecret = (
+  secretStorage: SecretStorageLike | undefined,
+  secretId: string | undefined,
+  fallback: string | undefined,
+  label: string
+): string => {
+  const trimmedId = secretId?.trim() ?? "";
+  if (trimmedId === "") {
+    return fallback ?? "";
+  }
+  const secretVal = secretStorage?.getSecret(trimmedId) ?? null;
+  if (secretVal === null) {
+    throw new Error(
+      `${label} "${trimmedId}" was not found in Obsidian SecretStorage.`
+    );
+  }
+  return secretVal;
+};
 
 /**
  * Strip runtime-only secret values before writing plain JSON to data.json.
@@ -12,8 +37,8 @@ export const sanitizeSettingsForSave = (
   settings: MynaSyncPluginSettings
 ): MynaSyncPluginSettings => {
   const sanitized = cloneDeep(settings);
-  if (sanitized.s3) {
-    delete sanitized.s3.s3SecretAccessKey;
+  if (sanitized.remote) {
+    delete sanitized.remote.authToken;
   }
   delete sanitized.password;
   return sanitized;
@@ -28,32 +53,23 @@ export const resolveRuntimeSecrets = (
   settings: MynaSyncPluginSettings
 ): MynaSyncPluginSettings => {
   const resolved = cloneDeep(settings);
-
-  const s3SecretId = resolved.s3?.s3SecretAccessKeySecretId?.trim() ?? "";
-  if (s3SecretId !== "") {
-    const secretVal = secretStorage?.getSecret(s3SecretId) ?? null;
-    if (secretVal === null) {
-      throw new Error(
-        `S3 Secret Access Key "${s3SecretId}" was not found in Obsidian SecretStorage.`
-      );
-    }
-    resolved.s3.s3SecretAccessKey = secretVal;
-  } else {
-    resolved.s3.s3SecretAccessKey = resolved.s3.s3SecretAccessKey ?? "";
+  if (!resolved.remote) {
+    resolved.remote = { ...DEFAULT_REMOTE_CONFIG };
   }
 
-  const passwordSecretId = resolved.passwordSecretId?.trim() ?? "";
-  if (passwordSecretId !== "") {
-    const passwordVal = secretStorage?.getSecret(passwordSecretId) ?? null;
-    if (passwordVal === null) {
-      throw new Error(
-        `Encryption password "${passwordSecretId}" was not found in Obsidian SecretStorage.`
-      );
-    }
-    resolved.password = passwordVal;
-  } else {
-    resolved.password = resolved.password ?? "";
-  }
+  resolved.remote.authToken = resolveSecret(
+    secretStorage,
+    resolved.remote.authTokenSecretId,
+    resolved.remote.authToken,
+    "Remote auth token"
+  );
+
+  resolved.password = resolveSecret(
+    secretStorage,
+    resolved.passwordSecretId,
+    resolved.password,
+    "Encryption password"
+  );
 
   return resolved;
 };

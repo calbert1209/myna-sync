@@ -7,37 +7,23 @@ import type { LangTypeAndAuto } from "./i18n";
 
 export const DEFAULT_CONTENT_TYPE = "application/octet-stream";
 
-export type SUPPORTED_SERVICES_TYPE = "s3";
+export type SUPPORTED_SERVICES_TYPE = "myna";
 
-export type S3PresetType = "aws" | "r2" | "b2" | "minio" | "custom";
-
-export interface S3Config {
-  s3Endpoint: string;
-  s3Region: string;
-  s3AccessKeyID: string;
-  /**
-   * Runtime-only secret resolved from Obsidian SecretStorage; stripped before saving.
-   */
-  s3SecretAccessKey?: string;
-  /**
-   * SecretStorage ID referencing the S3 Secret Access Key.
-   */
-  s3SecretAccessKeySecretId?: string;
-  s3BucketName: string;
-
-  partsConcurrency?: number;
-  forcePathStyle?: boolean;
-  remotePrefix?: string;
-
-  useAccurateMTime?: boolean;
-
-  preset?: S3PresetType;
-
-  /**
-   * @deprecated
-   */
-  bypassCorsLocally?: boolean;
+export interface RemoteConfig {
+  endpointUrl: string;
+  /** Runtime-only Bearer token resolved from Obsidian SecretStorage; stripped before saving. */
+  authToken?: string;
+  /** SecretStorage ID referencing the Bearer Access Token. */
+  authTokenSecretId?: string;
+  /** Server-managed vault ID (auto-selected/created as "default" if omitted). */
+  vaultId?: string;
 }
+
+export const DEFAULT_REMOTE_CONFIG: RemoteConfig = {
+  endpointUrl: "",
+  authTokenSecretId: "",
+  vaultId: "",
+};
 
 export type SyncDirectionType =
   | "bidirectional"
@@ -55,7 +41,7 @@ export interface ProfilerConfig {
 }
 
 export interface MynaSyncPluginSettings {
-  s3: S3Config;
+  remote: RemoteConfig;
 
   /**
    * Runtime-only encryption password resolved from Obsidian SecretStorage; stripped before saving.

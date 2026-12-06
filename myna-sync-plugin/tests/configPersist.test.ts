@@ -1,24 +1,22 @@
 import { strict as assert } from "assert";
 
-import type { MynaSyncPluginSettings } from "../src/baseTypes";
+import {
+  DEFAULT_REMOTE_CONFIG,
+  type MynaSyncPluginSettings,
+} from "../src/baseTypes";
 import {
   resolveRuntimeSecrets,
   sanitizeSettingsForSave,
 } from "../src/configPersist";
 
 const BASE_SETTINGS: MynaSyncPluginSettings = {
-  s3: {
-    s3Endpoint: "https://s3.us-east-1.amazonaws.com",
-    s3Region: "us-east-1",
-    s3AccessKeyID: "acc",
-    s3SecretAccessKeySecretId: "myna-s3-secret",
-    s3BucketName: "my-vault-bucket",
-    forcePathStyle: false,
-    remotePrefix: "vault/",
-    preset: "aws",
+  remote: {
+    endpointUrl: "https://sync.example.com",
+    authTokenSecretId: "myna-auth-token",
+    vaultId: "default",
   },
   passwordSecretId: "myna-enc-password",
-  serviceType: "s3",
+  serviceType: "myna",
   encryptionMethod: "openssl-base64",
   currLogLevel: "info",
   ignorePaths: ["somefoldertoignore"],
@@ -29,20 +27,23 @@ describe("Config Persist & SecretStorage tests", () => {
   it("should strip runtime secrets on sanitizeSettingsForSave without obfuscating JSON", () => {
     const dirty: MynaSyncPluginSettings = {
       ...BASE_SETTINGS,
-      s3: {
-        ...BASE_SETTINGS.s3,
-        s3SecretAccessKey: "raw-secret-key",
+      remote: {
+        ...BASE_SETTINGS.remote,
+        authToken: "raw-bearer-token",
       },
       password: "raw-encryption-password",
     };
 
     const saved = sanitizeSettingsForSave(dirty);
 
-    assert.equal("s3SecretAccessKey" in saved.s3, false);
+    assert.equal("authToken" in saved.remote, false);
     assert.equal("password" in saved, false);
-    assert.equal(saved.s3.s3SecretAccessKeySecretId, "myna-s3-secret");
+    assert.equal("authToken" in dirty.remote, true);
+    assert.equal("password" in dirty, true);
+    assert.equal(saved.remote.authTokenSecretId, "myna-auth-token");
     assert.equal(saved.passwordSecretId, "myna-enc-password");
-    assert.equal(saved.s3.s3BucketName, "my-vault-bucket");
+    assert.equal(saved.remote.endpointUrl, "https://sync.example.com");
+    assert.equal(saved.remote.vaultId, "default");
 
     // Plain JSON round-trip preserves structure without obfuscation
     const roundTripped = JSON.parse(
@@ -53,7 +54,7 @@ describe("Config Persist & SecretStorage tests", () => {
 
   it("should resolve SecretStorage IDs into a runtime clone without mutating persisted settings", () => {
     const secrets = new Map<string, string>([
-      ["myna-s3-secret", "sec-测试中文-🍎"],
+      ["myna-auth-token", "tok-测试中文-🍎"],
       ["myna-enc-password", "super-secret-pass"],
     ]);
     const mockStorage = {
@@ -62,18 +63,18 @@ describe("Config Persist & SecretStorage tests", () => {
 
     const resolved = resolveRuntimeSecrets(mockStorage, BASE_SETTINGS);
 
-    assert.equal(resolved.s3.s3SecretAccessKey, "sec-测试中文-🍎");
+    assert.equal(resolved.remote.authToken, "tok-测试中文-🍎");
     assert.equal(resolved.password, "super-secret-pass");
-    assert.equal("s3SecretAccessKey" in BASE_SETTINGS.s3, false);
+    assert.equal("authToken" in BASE_SETTINGS.remote, false);
     assert.equal("password" in BASE_SETTINGS, false);
   });
 
   it("should default empty secret IDs to empty strings", () => {
     const noSecrets: MynaSyncPluginSettings = {
       ...BASE_SETTINGS,
-      s3: {
-        ...BASE_SETTINGS.s3,
-        s3SecretAccessKeySecretId: "",
+      remote: {
+        ...BASE_SETTINGS.remote,
+        authTokenSecretId: "",
       },
       passwordSecretId: "",
     };
@@ -82,8 +83,26 @@ describe("Config Persist & SecretStorage tests", () => {
     };
 
     const resolved = resolveRuntimeSecrets(mockStorage, noSecrets);
-    assert.equal(resolved.s3.s3SecretAccessKey, "");
+    assert.equal(resolved.remote.authToken, "");
     assert.equal(resolved.password, "");
+  });
+
+  it("should initialize remote from DEFAULT_REMOTE_CONFIG when missing", () => {
+    const legacySettings = {
+      serviceType: "myna",
+      passwordSecretId: "",
+    } as unknown as MynaSyncPluginSettings;
+    const mockStorage = {
+      getSecret: () => null,
+    };
+
+    const resolved = resolveRuntimeSecrets(mockStorage, legacySettings);
+    assert.deepEqual(resolved.remote, {
+      ...DEFAULT_REMOTE_CONFIG,
+      authToken: "",
+    });
+    assert.equal(resolved.password, "");
+    assert.equal("remote" in legacySettings, false);
   });
 
   it("should throw a clear error when a configured secret ID is missing from SecretStorage", () => {
@@ -93,7 +112,19 @@ describe("Config Persist & SecretStorage tests", () => {
 
     assert.throws(
       () => resolveRuntimeSecrets(mockStorage, BASE_SETTINGS),
-      /myna-s3-secret/
+      /myna-auth-token/
+    );
+
+    const missingPasswordSettings: MynaSyncPluginSettings = {
+      ...BASE_SETTINGS,
+      remote: {
+        ...BASE_SETTINGS.remote,
+        authTokenSecretId: "",
+      },
+    };
+    assert.throws(
+      () => resolveRuntimeSecrets(mockStorage, missingPasswordSettings),
+      /myna-enc-password/
     );
   });
 });
