@@ -8,17 +8,16 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o s3-gateway .
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o myna-sync-server .
 
 FROM alpine:latest
 
 RUN apk --no-cache add ca-certificates
 
 WORKDIR /app
-COPY --from=builder /app/s3-gateway /app/s3-gateway
+COPY --from=builder /app/myna-sync-server /app/myna-sync-server
 
 ENV PORT=8080
 EXPOSE 8080
 
-ENTRYPOINT ["/app/s3-gateway"]
-
+ENTRYPOINT ["/app/myna-sync-server"]

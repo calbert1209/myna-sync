@@ -3,17 +3,23 @@ set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID to your GCP project ID}"
 REGION="${REGION:-us-central1}"
-SERVICE_NAME="${SERVICE_NAME:-s3-gateway}"
+SERVICE_NAME="${SERVICE_NAME:-myna-sync-server}"
 BUCKET_NAME="${BUCKET_NAME:?Set BUCKET_NAME to your target GCS bucket name}"
-SERVICE_ACCOUNT_NAME="${SERVICE_ACCOUNT_NAME:-s3-gateway-sa}"
-S3_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID:-}"
-S3_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY:-}"
+SERVICE_ACCOUNT_NAME="${SERVICE_ACCOUNT_NAME:-myna-sync-server-sa}"
+MYNA_AUTH_SECRET="${MYNA_AUTH_SECRET:-}"
+MYNA_UPLOAD_SECRET="${MYNA_UPLOAD_SECRET:-}"
 
 SA_EMAIL="${SERVICE_ACCOUNT_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE_URI="gcr.io/${PROJECT_ID}/${SERVICE_NAME}:latest"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GATEWAY_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SERVER_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT
 
 echo "==> Configuring GCP project: ${PROJECT_ID} (${REGION})"
 gcloud config set project "${PROJECT_ID}" >/dev/null
@@ -32,10 +38,41 @@ if ! gcloud storage buckets describe "gs://${BUCKET_NAME}" >/dev/null 2>&1; then
     --uniform-bucket-level-access
 fi
 
+echo "==> Enabling Object Versioning and lifecycle policy on gs://${BUCKET_NAME}..."
+gcloud storage buckets update "gs://${BUCKET_NAME}" --versioning
+
+LIFECYCLE_FILE="${TMP_DIR}/lifecycle.json"
+cat > "${LIFECYCLE_FILE}" <<'EOF'
+{
+  "rule": [
+    {
+      "action": {
+        "type": "Delete"
+      },
+      "condition": {
+        "daysSinceNoncurrentTime": 30
+      }
+    },
+    {
+      "action": {
+        "type": "Delete"
+      },
+      "condition": {
+        "age": 1,
+        "matchesPrefix": [
+          "_uploads/"
+        ]
+      }
+    }
+  ]
+}
+EOF
+gcloud storage buckets update "gs://${BUCKET_NAME}" --lifecycle-file="${LIFECYCLE_FILE}"
+
 echo "==> Ensuring Service Account ${SA_EMAIL} exists..."
 if ! gcloud iam service-accounts describe "${SA_EMAIL}" >/dev/null 2>&1; then
   gcloud iam service-accounts create "${SERVICE_ACCOUNT_NAME}" \
-    --display-name="S3 Gateway Cloud Run Service Account"
+    --display-name="Myna Sync Server Cloud Run Service Account"
 fi
 
 echo "==> Granting roles/storage.objectAdmin and roles/storage.legacyBucketReader on gs://${BUCKET_NAME} to ${SA_EMAIL}..."
@@ -55,6 +92,13 @@ ensure_secret() {
   fi
   if [[ -n "${secret_value}" ]]; then
     printf "%s" "${secret_value}" | gcloud secrets versions add "${secret_name}" --data-file=-
+  else
+    local existing_version
+    existing_version="$(gcloud secrets versions list "${secret_name}" --filter='state=ENABLED' --limit=1 --format='value(name)' 2>/dev/null || true)"
+    if [[ -z "${existing_version}" ]]; then
+      echo "    Generating random hex secret for ${secret_name}..."
+      printf "%s" "$(openssl rand -hex 32)" | gcloud secrets versions add "${secret_name}" --data-file=-
+    fi
   fi
   gcloud secrets add-iam-policy-binding "${secret_name}" \
     --member="serviceAccount:${SA_EMAIL}" \
@@ -62,11 +106,11 @@ ensure_secret() {
 }
 
 echo "==> Configuring Secret Manager credentials..."
-ensure_secret "s3-access-key-id" "${S3_ACCESS_KEY_ID}"
-ensure_secret "s3-secret-access-key" "${S3_SECRET_ACCESS_KEY}"
+ensure_secret "myna-auth-secret" "${MYNA_AUTH_SECRET}"
+ensure_secret "myna-upload-secret" "${MYNA_UPLOAD_SECRET}"
 
 echo "==> Building container image ${IMAGE_URI} via Cloud Build..."
-gcloud builds submit "${GATEWAY_DIR}" --tag "${IMAGE_URI}"
+gcloud builds submit "${SERVER_DIR}" --tag "${IMAGE_URI}"
 
 echo "==> Deploying ${SERVICE_NAME} to Cloud Run..."
 gcloud run deploy "${SERVICE_NAME}" \
@@ -75,8 +119,13 @@ gcloud run deploy "${SERVICE_NAME}" \
   --platform="managed" \
   --service-account="${SA_EMAIL}" \
   --allow-unauthenticated \
-  --set-env-vars="STORAGE_BACKEND=gcs,GCS_BUCKET_NAME=${BUCKET_NAME},AWS_REGION=${REGION}" \
-  --set-secrets="S3_ACCESS_KEY_ID=s3-access-key-id:latest,S3_SECRET_ACCESS_KEY=s3-secret-access-key:latest"
+  --min-instances=0 \
+  --max-instances=5 \
+  --concurrency=80 \
+  --timeout=300 \
+  --memory=256Mi \
+  --set-env-vars="STORAGE_BACKEND=gcs,GCS_BUCKET_NAME=${BUCKET_NAME}" \
+  --set-secrets="MYNA_AUTH_SECRET=myna-auth-secret:latest,MYNA_UPLOAD_SECRET=myna-upload-secret:latest"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --format='value(status.url)')"
 echo "==> Deployment complete!"

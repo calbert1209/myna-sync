@@ -1,5 +1,5 @@
 data/
-s3-gateway
+myna-sync-server
 *.exe
 .git
 .DS_Store
