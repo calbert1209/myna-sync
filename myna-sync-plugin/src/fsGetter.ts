@@ -1,6 +1,6 @@
 import type { MynaSyncPluginSettings } from "./baseTypes";
 import type { FakeFs } from "./fsAll";
-import { FakeFsS3 } from "./fsS3";
+import { FakeFsRemote } from "./fsRemote";
 
 /**
  * To avoid circular dependency, we need a new file here.
@@ -11,8 +11,8 @@ export function getClient(
   _saveUpdatedConfigFunc?: () => Promise<any>
 ): FakeFs {
   switch (settings.serviceType) {
-    case "s3":
-      return new FakeFsS3(settings.s3);
+    case "myna":
+      return new FakeFsRemote(settings.remote);
     default:
       throw Error(`cannot init client for serviceType=${settings.serviceType}`);
   }

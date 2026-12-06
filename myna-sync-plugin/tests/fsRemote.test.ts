@@ -1,0 +1,677 @@
+import { strict as assert } from "assert";
+import Module from "module";
+import type { RequestUrlParam, RequestUrlResponse } from "obsidian";
+import type { RemoteConfig } from "../src/baseTypes";
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string | ArrayBuffer;
+  contentType?: string;
+}
+
+type RequestHandler = (
+  req: RequestUrlParam
+) => Promise<Partial<RequestUrlResponse>> | Partial<RequestUrlResponse>;
+
+let activeHandler: RequestHandler = async () => ({
+  status: 200,
+  headers: {},
+  arrayBuffer: new ArrayBuffer(0),
+  text: "",
+  json: {},
+});
+
+const recordedRequests: RecordedRequest[] = [];
+
+const obsidianStub = {
+  Platform: {
+    isAndroidApp: false,
+    isIosApp: false,
+    isMobile: false,
+    isDesktop: true,
+    isDesktopApp: true,
+  },
+  requireApiVersion: (_version: string) => true,
+  requestUrl: async (param: RequestUrlParam): Promise<RequestUrlResponse> => {
+    recordedRequests.push({
+      url: param.url,
+      method: param.method ?? "GET",
+      headers: { ...(param.headers ?? {}) },
+      body: param.body,
+      contentType: param.contentType,
+    });
+    const res = await activeHandler(param);
+    return {
+      status: res.status ?? 200,
+      headers: res.headers ?? {},
+      arrayBuffer: res.arrayBuffer ?? new ArrayBuffer(0),
+      text: res.text ?? "",
+      json: res.json ?? {},
+    };
+  },
+};
+
+function jsonResponse(
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {}
+): Partial<RequestUrlResponse> {
+  const text = JSON.stringify(body);
+  return {
+    status,
+    headers: { "Content-Type": "application/json", ...headers },
+    text,
+    json: body,
+    arrayBuffer: new TextEncoder().encode(text).buffer,
+  };
+}
+
+function makeFilledBuffer(size: number, seedOffset = 0): ArrayBuffer {
+  const buf = new Uint8Array(size);
+  for (let i = 0; i < size; i++) {
+    buf[i] = (i + seedOffset) % 251;
+  }
+  return buf.buffer;
+}
+
+function createRemoteConfig(
+  overrides: Partial<RemoteConfig> = {}
+): RemoteConfig {
+  return {
+    endpointUrl: "https://sync.example.com///",
+    authToken: "secret-bearer-token",
+    authTokenSecretId: "token-secret-id",
+    vaultId: "default",
+    ...overrides,
+  };
+}
+
+describe("FakeFsRemote tests", () => {
+  let origLoad: (request: string, parent: unknown, isMain: boolean) => unknown;
+  let FakeFsRemote: typeof import("../src/fsRemote").FakeFsRemote;
+
+  const clearCachedModules = () => {
+    for (const rel of ["../src/fsRemote", "../src/fsGetter", "../src/misc"]) {
+      try {
+        delete require.cache[require.resolve(rel)];
+      } catch {
+        // ignore if not loaded
+      }
+    }
+  };
+
+  before(() => {
+    const mod = Module as unknown as {
+      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+    };
+    origLoad = mod._load;
+    mod._load = function (request: string, parent: unknown, isMain: boolean) {
+      if (request === "obsidian") {
+        return obsidianStub;
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    clearCachedModules();
+    ({ FakeFsRemote } = require("../src/fsRemote"));
+  });
+
+  after(() => {
+    clearCachedModules();
+    const mod = Module as unknown as {
+      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
+    };
+    mod._load = origLoad;
+  });
+
+  beforeEach(() => {
+    recordedRequests.length = 0;
+  });
+
+  it("normalizes endpointUrl trailing slashes and defaults empty vaultId to 'default'", () => {
+    const fs = new FakeFsRemote(
+      createRemoteConfig({
+        endpointUrl: "https://myna.dev/api///",
+        vaultId: "  ",
+      })
+    );
+    assert.equal(fs.kind, "myna");
+    assert.equal(fs.endpointUrl, "https://myna.dev/api");
+    assert.equal(fs.vaultId, "default");
+    assert.equal(fs.allowEmptyFile(), true);
+  });
+
+  it("auto-creates 'default' vault when GET /v1/vaults is empty", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig({ vaultId: "" }));
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      if (req.url.endsWith("/v1/me") && req.method === "GET") {
+        return jsonResponse(200, { userId: "alice", maxFileMB: 100 });
+      }
+      if (req.url.endsWith("/v1/vaults") && req.method === "GET") {
+        return jsonResponse(200, { vaults: [] });
+      }
+      if (req.url.endsWith("/v1/vaults") && req.method === "POST") {
+        const parsed = JSON.parse(req.body as string);
+        assert.equal(parsed.id, "default");
+        return jsonResponse(201, {
+          id: "default",
+          createdAt: "2026-12-06T00:00:00Z",
+        });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const userId = await fs.getUserDisplayName();
+    assert.equal(userId, "alice");
+    const ensured = await fs.ensureVault();
+    assert.equal(ensured, "default");
+    assert.equal(fs.vaultId, "default");
+
+    assert.equal(recordedRequests.length, 3);
+    for (const r of recordedRequests) {
+      assert.equal(r.headers.Authorization, "Bearer secret-bearer-token");
+    }
+    assert.equal(recordedRequests[0].url, "https://sync.example.com/v1/me");
+    assert.equal(recordedRequests[1].url, "https://sync.example.com/v1/vaults");
+    assert.equal(recordedRequests[2].method, "POST");
+  });
+
+  it("creates configured vaultId when not present in listVaults", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig({ vaultId: "work-vault" }));
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      if (req.url.endsWith("/v1/vaults") && req.method === "GET") {
+        return jsonResponse(200, {
+          vaults: [{ id: "default", createdAt: "2026-12-01T00:00:00Z" }],
+        });
+      }
+      if (req.url.endsWith("/v1/vaults") && req.method === "POST") {
+        const parsed = JSON.parse(req.body as string);
+        assert.equal(parsed.id, "work-vault");
+        return jsonResponse(201, {
+          id: "work-vault",
+          createdAt: "2026-12-06T00:00:00Z",
+        });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const ensured = await fs.ensureVault();
+    assert.equal(ensured, "work-vault");
+    assert.equal(recordedRequests.length, 2);
+    assert.equal(recordedRequests[1].method, "POST");
+  });
+
+  it("walks paginated objects and synthesizes folder entities", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig({ vaultId: "notes" }));
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      assert.equal(url.pathname, "/v1/vaults/notes/objects");
+      const cursor = url.searchParams.get("cursor");
+      if (!cursor) {
+        return jsonResponse(200, {
+          objects: [
+            {
+              key: "folder/sub/a.md",
+              size: 120,
+              etag: '"etag-a"',
+              mtimeCli: 1733450000123,
+              ctimeCli: 1733400000456,
+              mtimeSvr: 1733450001000,
+            },
+          ],
+          nextCursor: "page-2",
+          truncated: true,
+        });
+      }
+      assert.equal(cursor, "page-2");
+      return jsonResponse(200, {
+        objects: [
+          {
+            key: "folder/b.md",
+            size: 50,
+            etag: '"etag-b"',
+            mtimeCli: 1733450005555,
+            ctimeCli: 1733400005000,
+            mtimeSvr: 1733450006000,
+          },
+        ],
+        nextCursor: "",
+        truncated: false,
+      });
+    };
+
+    const entities = await fs.walk();
+    assert.equal(recordedRequests.length, 2);
+
+    const byKey = new Map(entities.map((e) => [e.key, e]));
+    assert.equal(byKey.get("folder/sub/a.md")?.mtimeCli, 1733450000123);
+    assert.equal(byKey.get("folder/sub/a.md")?.size, 120);
+    assert.equal(byKey.get("folder/b.md")?.etag, '"etag-b"');
+
+    const folderEntity = byKey.get("folder/");
+    assert.ok(folderEntity);
+    assert.equal(folderEntity.synthesizedFolder, true);
+    assert.equal(folderEntity.mtimeSvr, 1733450006000);
+
+    const subFolderEntity = byKey.get("folder/sub/");
+    assert.ok(subFolderEntity);
+    assert.equal(subFolderEntity.synthesizedFolder, true);
+    assert.equal(subFolderEntity.mtimeSvr, 1733450001000);
+  });
+
+  it("walkPartial passes limit=10 and stops after the first page", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      assert.equal(url.searchParams.get("limit"), "10");
+      return jsonResponse(200, {
+        objects: [
+          {
+            key: "first.md",
+            size: 10,
+            etag: '"e1"',
+            mtimeCli: 1733450000001,
+            ctimeCli: 1733450000001,
+            mtimeSvr: 1733450000002,
+          },
+        ],
+        nextCursor: "ignored-cursor",
+        truncated: true,
+      });
+    };
+
+    const entities = await fs.walkPartial();
+    assert.equal(recordedRequests.length, 1);
+    assert.equal(entities.length, 1);
+    assert.equal(entities[0].key, "first.md");
+  });
+
+  it("stats files via HEAD with case-insensitive headers and folders from cache/synth", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      assert.equal(req.method, "HEAD");
+      const url = new URL(req.url);
+      assert.equal(url.pathname, "/v1/vaults/default/objects");
+      assert.equal(url.searchParams.get("key"), "notes/hello world.md");
+      return {
+        status: 200,
+        headers: {
+          "content-length": "42",
+          etag: '"abc123"',
+          "x-myna-mtime-cli": "1733450000999",
+          "X-MYNA-CTIME-CLI": "1733400000111",
+          "Last-Modified": "Fri, 06 Dec 2024 00:00:00 GMT",
+        },
+      };
+    };
+
+    const fileStat = await fs.stat("notes/hello world.md");
+    assert.equal(fileStat.key, "notes/hello world.md");
+    assert.equal(fileStat.size, 42);
+    assert.equal(fileStat.etag, '"abc123"');
+    assert.equal(fileStat.mtimeCli, 1733450000999);
+    assert.equal(fileStat.ctimeCli, 1733400000111);
+    assert.equal(
+      fileStat.mtimeSvr,
+      Date.parse("Fri, 06 Dec 2024 00:00:00 GMT")
+    );
+    assert.equal(fileStat.synthesizedFolder, false);
+
+    const cachedFolder = await fs.mkdir("notes/sub", 12345, 12000);
+    assert.equal(cachedFolder.key, "notes/sub/");
+    assert.equal(cachedFolder.synthesizedFolder, true);
+    assert.equal((await fs.stat("notes/sub/")).mtimeCli, 12345);
+
+    const uncachedFolder = await fs.stat("other/");
+    assert.equal(uncachedFolder.key, "other/");
+    assert.equal(uncachedFolder.synthesizedFolder, true);
+  });
+
+  it("uploads small files via single PUT and updates parent folder cache", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    const payload = new TextEncoder().encode("hello myna").buffer;
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      assert.equal(req.method, "PUT");
+      const url = new URL(req.url);
+      assert.equal(url.pathname, "/v1/vaults/default/objects/content");
+      assert.equal(url.searchParams.get("key"), "dir/note.md");
+      assert.equal(req.headers?.["X-Myna-Mtime-Cli"], "1733450000123");
+      assert.equal(req.headers?.["X-Myna-Ctime-Cli"], "1733400000456");
+      assert.equal((req.body as ArrayBuffer).byteLength, payload.byteLength);
+      return jsonResponse(200, {
+        key: "dir/note.md",
+        size: payload.byteLength,
+        etag: '"small-etag"',
+        mtimeCli: 1733450000123,
+        ctimeCli: 1733400000456,
+        mtimeSvr: 1733450001000,
+      });
+    };
+
+    const res = await fs.writeFile(
+      "dir/note.md",
+      payload,
+      1733450000123,
+      1733400000456
+    );
+    assert.equal(res.key, "dir/note.md");
+    assert.equal(res.etag, '"small-etag"');
+    assert.equal(res.mtimeCli, 1733450000123);
+    assert.equal(fs.synthFoldersCache["dir/"]?.synthesizedFolder, true);
+  });
+
+  it("uploads >5 MB files via chunked upload session and completes parts in order", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    const size = 11 * 1024 * 1024; // 3 parts: 5MB, 5MB, 1MB
+    const payload = makeFilledBuffer(size, 7);
+    const receivedParts = new Map<number, ArrayBuffer>();
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/vaults/default/uploads"
+      ) {
+        const body = JSON.parse(req.body as string);
+        assert.equal(body.key, "assets/large.bin");
+        assert.equal(body.mtimeCli, 1733450000500);
+        assert.equal(body.ctimeCli, 1733400000100);
+        return jsonResponse(201, { uploadId: "upload-token-123" });
+      }
+      const partMatch = url.pathname.match(
+        /^\/v1\/vaults\/default\/uploads\/upload-token-123\/parts\/(\d+)$/
+      );
+      if (req.method === "PUT" && partMatch) {
+        const partNumber = Number.parseInt(partMatch[1], 10);
+        const buf = req.body as ArrayBuffer;
+        receivedParts.set(partNumber, buf);
+        return jsonResponse(200, {
+          partNumber,
+          etag: `"part-etag-${partNumber}"`,
+          size: buf.byteLength,
+        });
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/vaults/default/uploads/upload-token-123/complete"
+      ) {
+        const body = JSON.parse(req.body as string);
+        assert.deepEqual(body.parts, [
+          { partNumber: 1, etag: '"part-etag-1"' },
+          { partNumber: 2, etag: '"part-etag-2"' },
+          { partNumber: 3, etag: '"part-etag-3"' },
+        ]);
+        return jsonResponse(200, {
+          key: "assets/large.bin",
+          size,
+          etag: '"final-etag"',
+          mtimeCli: 1733450000500,
+          ctimeCli: 1733400000100,
+          mtimeSvr: 1733450002000,
+        });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const res = await fs.writeFile(
+      "assets/large.bin",
+      payload,
+      1733450000500,
+      1733400000100
+    );
+    assert.equal(res.size, size);
+    assert.equal(res.etag, '"final-etag"');
+    assert.equal(receivedParts.size, 3);
+    assert.equal(receivedParts.get(1)?.byteLength, 5 * 1024 * 1024);
+    assert.equal(receivedParts.get(2)?.byteLength, 5 * 1024 * 1024);
+    assert.equal(receivedParts.get(3)?.byteLength, 1 * 1024 * 1024);
+  });
+
+  it("aborts chunked upload via DELETE when a part upload fails", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    const payload = makeFilledBuffer(6 * 1024 * 1024); // 2 parts
+    let abortCalled = false;
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/vaults/default/uploads"
+      ) {
+        return jsonResponse(201, { uploadId: "abort-me" });
+      }
+      if (req.method === "PUT" && url.pathname.endsWith("/parts/1")) {
+        return jsonResponse(200, { partNumber: 1, etag: '"p1"' });
+      }
+      if (req.method === "PUT" && url.pathname.endsWith("/parts/2")) {
+        return jsonResponse(500, {
+          code: "storage_error",
+          message: "part 2 failed",
+        });
+      }
+      if (
+        req.method === "DELETE" &&
+        url.pathname === "/v1/vaults/default/uploads/abort-me"
+      ) {
+        abortCalled = true;
+        return { status: 204 };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    await assert.rejects(
+      () => fs.writeFile("broken.bin", payload, 1000, 1000),
+      /HTTP 500.*part 2 failed/
+    );
+    assert.equal(abortCalled, true);
+  });
+
+  it("returns empty ArrayBuffer without Range/GET for 0-byte readFile", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      assert.equal(req.method, "HEAD");
+      return {
+        status: 200,
+        headers: {
+          "Content-Length": "0",
+          ETag: '"empty"',
+        },
+      };
+    };
+
+    const data = await fs.readFile("empty.md");
+    assert.equal(data.byteLength, 0);
+    assert.equal(recordedRequests.length, 1);
+    assert.equal(recordedRequests[0].method, "HEAD");
+  });
+
+  it("downloads >16 MB files using <=8 MB Range slices and stitches bytes", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    const totalSize = 17 * 1024 * 1024; // 8MB + 8MB + 1MB
+    const fullBuffer = makeFilledBuffer(totalSize, 13);
+    const fullView = new Uint8Array(fullBuffer);
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      if (req.method === "HEAD") {
+        return {
+          status: 200,
+          headers: {
+            "Content-Length": String(totalSize),
+            ETag: '"big-etag"',
+          },
+        };
+      }
+      if (req.method === "GET") {
+        assert.equal(url.pathname, "/v1/vaults/default/objects/content");
+        const rangeHeader = req.headers?.Range ?? "";
+        const match = rangeHeader.match(/^bytes=(\d+)-(\d+)$/);
+        assert.ok(match, `Expected Range header, got ${rangeHeader}`);
+        const start = Number.parseInt(match[1], 10);
+        const end = Number.parseInt(match[2], 10);
+        return {
+          status: 206,
+          headers: {
+            "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+          },
+          arrayBuffer: fullBuffer.slice(start, end + 1),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const downloaded = await fs.readFile("video.bin");
+    assert.equal(downloaded.byteLength, totalSize);
+    assert.deepEqual(new Uint8Array(downloaded), fullView);
+
+    const getReqs = recordedRequests.filter((r) => r.method === "GET");
+    assert.equal(getReqs.length, 3);
+    assert.equal(getReqs[0].headers.Range, "bytes=0-8388607");
+    assert.equal(getReqs[1].headers.Range, "bytes=8388608-16777215");
+    assert.equal(getReqs[2].headers.Range, "bytes=16777216-17825791");
+  });
+
+  it("deletes files via DELETE and folders from synthFoldersCache, and rejects rename", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    await fs.mkdir("temp/", 1000, 1000);
+    assert.ok(fs.synthFoldersCache["temp/"]);
+
+    await fs.rm("temp/");
+    assert.equal(fs.synthFoldersCache["temp/"], undefined);
+    assert.equal(recordedRequests.length, 0);
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      assert.equal(req.method, "DELETE");
+      const url = new URL(req.url);
+      assert.equal(url.pathname, "/v1/vaults/default/objects");
+      assert.equal(url.searchParams.get("key"), "old.md");
+      return { status: 204 };
+    };
+
+    await fs.rm("old.md");
+    assert.equal(recordedRequests.length, 1);
+
+    await assert.rejects(
+      () => fs.rename("a.md", "b.md"),
+      /rename not implemented for remote/
+    );
+  });
+
+  it("surfaces 401/403 and 413 errors clearly", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+
+    activeHandler = async () =>
+      jsonResponse(401, { code: "unauthorized", message: "token revoked" });
+    await assert.rejects(
+      () => fs.getUserDisplayName(),
+      /Authentication rejected \(401\).*token revoked/
+    );
+
+    activeHandler = async () =>
+      jsonResponse(413, { code: "too_large", message: "maxFileMB exceeded" });
+    await assert.rejects(
+      () => fs.writeFile("huge.bin", new ArrayBuffer(10), 1000, 1000),
+      /Payload too large \(413\).*maxFileMB exceeded/
+    );
+  });
+
+  it("checkConnect runs /v1/me, vault init, and checkConnectCommonOps end-to-end", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig({ vaultId: "" }));
+    const store = new Map<string, ArrayBuffer>();
+    let vaultCreated = false;
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/v1/me") {
+        return jsonResponse(200, { userId: "bob", maxFileMB: 50 });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/vaults") {
+        return jsonResponse(200, {
+          vaults: vaultCreated ? [{ id: "default", createdAt: "now" }] : [],
+        });
+      }
+      if (req.method === "POST" && url.pathname === "/v1/vaults") {
+        vaultCreated = true;
+        return jsonResponse(201, { id: "default", createdAt: "now" });
+      }
+      if (
+        req.method === "PUT" &&
+        url.pathname === "/v1/vaults/default/objects/content"
+      ) {
+        const key = url.searchParams.get("key")!;
+        const body = req.body as ArrayBuffer;
+        store.set(key, body.slice(0));
+        return jsonResponse(200, {
+          key,
+          size: body.byteLength,
+          etag: '"ok"',
+          mtimeCli: Number(req.headers?.["X-Myna-Mtime-Cli"] ?? 1000),
+          ctimeCli: Number(req.headers?.["X-Myna-Ctime-Cli"] ?? 1000),
+          mtimeSvr: Date.now(),
+        });
+      }
+      if (
+        req.method === "HEAD" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        const key = url.searchParams.get("key")!;
+        const data = store.get(key);
+        if (!data) {
+          return { status: 404 };
+        }
+        return {
+          status: 200,
+          headers: { "Content-Length": String(data.byteLength), ETag: '"ok"' },
+        };
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects/content"
+      ) {
+        const key = url.searchParams.get("key")!;
+        const data = store.get(key);
+        if (!data) {
+          return { status: 404 };
+        }
+        return { status: 200, arrayBuffer: data.slice(0) };
+      }
+      if (
+        req.method === "DELETE" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        const key = url.searchParams.get("key")!;
+        store.delete(key);
+        return { status: 204 };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const ok = await fs.checkConnect();
+    assert.equal(ok, true);
+    assert.equal(vaultCreated, true);
+    assert.equal(store.size, 0);
+
+    // Verify failure callback path
+    let capturedErr: unknown;
+    activeHandler = async () =>
+      jsonResponse(403, { code: "forbidden", message: "denied" });
+    const failOk = await fs.checkConnect((err: unknown) => {
+      capturedErr = err;
+    });
+    assert.equal(failOk, false);
+    assert.ok(capturedErr instanceof Error);
+    assert.match(
+      (capturedErr as Error).message,
+      /Authentication rejected \(403\)/
+    );
+  });
+});

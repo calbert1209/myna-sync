@@ -24,18 +24,11 @@ function createTestSettings(
   serviceType: MynaSyncPluginSettings["serviceType"] | string
 ): MynaSyncPluginSettings {
   return {
-    s3: {
-      s3Endpoint: "s3.us-east-1.amazonaws.com",
-      s3Region: "us-east-1",
-      s3AccessKeyID: "test-access-key",
-      s3SecretAccessKey: "test-secret-key",
-      s3SecretAccessKeySecretId: "test-s3-secret",
-      s3BucketName: "test-bucket",
-      partsConcurrency: 5,
-      forcePathStyle: false,
-      remotePrefix: "",
-      useAccurateMTime: false,
-      bypassCorsLocally: true,
+    remote: {
+      endpointUrl: "https://sync.example.com",
+      authToken: "test-token",
+      authTokenSecretId: "test-remote-token",
+      vaultId: "default",
     },
     password: "",
     serviceType: serviceType as MynaSyncPluginSettings["serviceType"],
@@ -45,7 +38,7 @@ function createTestSettings(
 describe("fsGetter tests", () => {
   let origLoad: (request: string, parent: unknown, isMain: boolean) => unknown;
   let getClient: typeof import("../src/fsGetter").getClient;
-  let FakeFsS3: typeof import("../src/fsS3").FakeFsS3;
+  let FakeFsRemote: typeof import("../src/fsRemote").FakeFsRemote;
 
   before(() => {
     const mod = Module as unknown as {
@@ -60,7 +53,7 @@ describe("fsGetter tests", () => {
     };
 
     ({ getClient } = require("../src/fsGetter"));
-    ({ FakeFsS3 } = require("../src/fsS3"));
+    ({ FakeFsRemote } = require("../src/fsRemote"));
   });
 
   after(() => {
@@ -70,12 +63,12 @@ describe("fsGetter tests", () => {
     mod._load = origLoad;
   });
 
-  it("should return a FakeFsS3 instance for serviceType 's3'", () => {
-    const settings = createTestSettings("s3");
+  it("should return a FakeFsRemote instance for serviceType 'myna'", () => {
+    const settings = createTestSettings("myna");
     const client = getClient(settings, "test-vault", async () => {});
 
-    assert.ok(client instanceof FakeFsS3);
-    assert.equal(client.kind, "s3");
+    assert.ok(client instanceof FakeFsRemote);
+    assert.equal(client.kind, "myna");
   });
 
   it("should throw an explicit error for unsupported serviceType", () => {
