@@ -63,7 +63,7 @@ export MYNA_TOKEN="$(MYNA_AUTH_SECRET="$(gcloud secrets versions access latest -
 ./verify_e2e.sh
 ```
 
-Then configure **Myna Sync** (`myna-sync-plugin`) in Obsidian with:
+Then configure **Myna-Sync** (`myna-sync-plugin`) in Obsidian with:
 - **Endpoint URL**: your Cloud Run service URL (`MYNA_ENDPOINT`)
 - **Bearer Token**: a user token minted via `token mint --user <userId>`
 - **Vault ID**: auto-selected (`default`) or selected/created in plugin settings

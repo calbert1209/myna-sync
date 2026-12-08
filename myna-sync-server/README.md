@@ -1,6 +1,6 @@
 # myna-sync-server
 
-Lightweight, cloud-agnostic Go sync gateway for **Myna Sync** (`myna-sync-plugin`), backed by pluggable `BlobStore` storage (`local`, Google Cloud Storage, or AWS S3 / S3-compatible object stores).
+Lightweight, cloud-agnostic Go sync gateway for **Myna-Sync** (`myna-sync-plugin`), backed by pluggable `BlobStore` storage (`local`, Google Cloud Storage, or AWS S3 / S3-compatible object stores).
 
 ---
 
@@ -134,7 +134,7 @@ export MYNA_TOKEN="ms1...." # or set MYNA_AUTH_SECRET to auto-mint an e2e-test t
 
 ## Obsidian Plugin (`myna-sync-plugin`) Verification Runbook
 
-Configure **Myna Sync** (`myna-sync-plugin`) in a test Obsidian vault:
+Configure **Myna-Sync** (`myna-sync-plugin`) in a test Obsidian vault:
 1. **Endpoint URL**: Your Cloud Run HTTPS URL (e.g., `https://myna-sync-server-xxxx.a.run.app`) or `http://localhost:8080`
 2. **Bearer Token**: Token printed by `myna-sync-server token mint --user <userId>`
 3. **Vault ID**: Auto-selected/created (`default`) or chosen in plugin settings
