@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,13 +37,21 @@ type router struct {
 }
 
 // NewRouter constructs the /v1 HTTP handler backed by store and authenticator.
-func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, uploadSecret []byte) http.Handler {
+func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, uploadSecret []byte, opts ...RouterOption) http.Handler {
+	var cfg routerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	rt := &router{
 		store:         store,
 		authenticator: authenticator,
 		uploadSecret:  bytes.Clone(uploadSecret),
 		now:           time.Now,
 	}
+	limiter := newAuthFailureLimiter(cfg.authFailRate, cfg.authFailBurst)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_health", rt.handleHealth)
@@ -59,22 +68,49 @@ func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, upload
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/uploads/{uploadId}/complete", rt.handleCompleteUpload)
 	mux.HandleFunc("DELETE /v1/vaults/{vaultId}/uploads/{uploadId}", rt.handleAbortUpload)
 
-	return WithCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	core := WithCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/") || r.URL.Path == "/v1" {
-			principal, ok := rt.authenticateRequest(w, r)
+			clientIP := resolveClientIP(r, cfg.trustProxyHeaders)
+			if limiter != nil {
+				if allowed, retryAfter := limiter.allow(clientIP, rt.now()); !allowed {
+					if meta := requestLogMetaFromContext(r.Context()); meta != nil {
+						meta.authErr = "rate_limited"
+					}
+					secs := int(math.Ceil(retryAfter.Seconds()))
+					if secs < 1 {
+						secs = 1
+					}
+					w.Header().Set("Retry-After", strconv.Itoa(secs))
+					WriteError(w, http.StatusTooManyRequests, "rate_limited", "too many failed authentication attempts")
+					return
+				}
+			}
+
+			principal, authErrCode, isAuthFailure, ok := rt.authenticateRequest(w, r)
 			if !ok {
+				if meta := requestLogMetaFromContext(r.Context()); meta != nil {
+					meta.authErr = authErrCode
+				}
+				if limiter != nil && isAuthFailure {
+					limiter.recordFailure(clientIP, rt.now())
+				}
 				return
+			}
+			if meta := requestLogMetaFromContext(r.Context()); meta != nil {
+				meta.userID = principal.UserID
 			}
 			r = r.WithContext(context.WithValue(r.Context(), principalContextKey, principal))
 		}
 		mux.ServeHTTP(w, r)
 	}))
+
+	return withAccessLogging(cfg.accessLogger, cfg.trustProxyHeaders, cfg.logHealthchecks, rt.now, core)
 }
 
-func (rt *router) authenticateRequest(w http.ResponseWriter, r *http.Request) (*auth.Principal, bool) {
+func (rt *router) authenticateRequest(w http.ResponseWriter, r *http.Request) (*auth.Principal, string, bool, bool) {
 	if rt.authenticator == nil {
 		WriteError(w, http.StatusInternalServerError, "internal_error", "authenticator not configured")
-		return nil, false
+		return nil, "internal_error", false, false
 	}
 
 	principal, err := rt.authenticator.Authenticate(r.Context(), r)
@@ -82,22 +118,26 @@ func (rt *router) authenticateRequest(w http.ResponseWriter, r *http.Request) (*
 		switch {
 		case errors.Is(err, auth.ErrMissingAuth):
 			WriteError(w, http.StatusUnauthorized, "unauthorized", "missing authorization")
+			return nil, "unauthorized", true, false
 		case errors.Is(err, auth.ErrInvalidToken):
 			WriteError(w, http.StatusUnauthorized, "invalid_token", "invalid token")
+			return nil, "invalid_token", true, false
 		case errors.Is(err, auth.ErrTokenExpired):
 			WriteError(w, http.StatusUnauthorized, "token_expired", "token expired")
+			return nil, "token_expired", true, false
 		case errors.Is(err, auth.ErrTokenRevoked):
 			WriteError(w, http.StatusUnauthorized, "token_revoked", "token revoked")
+			return nil, "token_revoked", true, false
 		default:
 			WriteError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+			return nil, "internal_error", false, false
 		}
-		return nil, false
 	}
 	if principal == nil {
 		WriteError(w, http.StatusUnauthorized, "unauthorized", "missing principal")
-		return nil, false
+		return nil, "unauthorized", true, false
 	}
-	return principal, true
+	return principal, "", false, true
 }
 
 func principalFromContext(ctx context.Context) *auth.Principal {
