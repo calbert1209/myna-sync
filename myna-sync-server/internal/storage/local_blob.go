@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const metaSidecarSuffix = ".meta.json"
@@ -21,8 +22,11 @@ const metaSidecarSuffix = ".meta.json"
 var _ BlobStore = (*LocalBlobStore)(nil)
 
 type localBlobMeta struct {
-	ContentType string            `json:"content_type"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	ContentType   string            `json:"content_type"`
+	Metadata      map[string]string `json:"metadata,omitempty"`
+	ETag          string            `json:"etag,omitempty"`
+	Size          int64             `json:"size,omitempty"`
+	MTimeUnixNano int64             `json:"mtime_unix_nano,omitempty"`
 }
 
 // LocalBlobStore implements BlobStore on the local filesystem with JSON metadata sidecars.
@@ -192,17 +196,20 @@ func (l *LocalBlobStore) Get(ctx context.Context, key string, byteRange *ByteRan
 		return nil, nil, ErrBlobNotFound
 	}
 
-	etag, err := computeFileMD5ETag(f)
-	if err != nil {
-		_ = f.Close()
-		return nil, nil, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		_ = f.Close()
-		return nil, nil, err
+	meta := readLocalMeta(filePath + metaSidecarSuffix)
+	etag, ok := cachedETagIfValid(meta, info)
+	if !ok {
+		etag, err = computeFileMD5ETag(f)
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
 	}
 
-	meta := readLocalMeta(filePath + metaSidecarSuffix)
 	blobInfo := &BlobInfo{
 		Key:          key,
 		Size:         info.Size(),
@@ -273,22 +280,26 @@ func (l *LocalBlobStore) Put(ctx context.Context, key string, body io.Reader, si
 	}
 	cleanupTmp = false
 
-	if err := writeLocalMeta(filePath+metaSidecarSuffix, localBlobMeta{
-		ContentType: contentType,
-		Metadata:    normMeta,
-	}); err != nil {
+	statInfo, err := os.Stat(filePath)
+	if err != nil {
 		return nil, err
 	}
 
-	statInfo, err := os.Stat(filePath)
-	if err != nil {
+	etag := fmt.Sprintf("\"%x\"", hasher.Sum(nil))
+	if err := writeLocalMeta(filePath+metaSidecarSuffix, localBlobMeta{
+		ContentType:   contentType,
+		Metadata:      normMeta,
+		ETag:          etag,
+		Size:          statInfo.Size(),
+		MTimeUnixNano: statInfo.ModTime().UnixNano(),
+	}); err != nil {
 		return nil, err
 	}
 
 	return &BlobInfo{
 		Key:          key,
 		Size:         written,
-		ETag:         fmt.Sprintf("\"%x\"", hasher.Sum(nil)),
+		ETag:         etag,
 		LastModified: statInfo.ModTime().UTC(),
 		ContentType:  contentType,
 		Metadata:     normMeta,
@@ -453,24 +464,28 @@ func (l *LocalBlobStore) CompleteChunkedUpload(ctx context.Context, key string, 
 	}
 	cleanupTmp = false
 
+	statInfo, err := os.Stat(filePath)
+	if err != nil {
+		return nil, err
+	}
+
+	etag := fmt.Sprintf("\"%x\"", hasher.Sum(nil))
 	if err := writeLocalMeta(filePath+metaSidecarSuffix, localBlobMeta{
-		ContentType: contentType,
-		Metadata:    normMeta,
+		ContentType:   contentType,
+		Metadata:      normMeta,
+		ETag:          etag,
+		Size:          statInfo.Size(),
+		MTimeUnixNano: statInfo.ModTime().UnixNano(),
 	}); err != nil {
 		return nil, err
 	}
 
 	_ = os.RemoveAll(chunkDir)
 
-	statInfo, err := os.Stat(filePath)
-	if err != nil {
-		return nil, err
-	}
-
 	return &BlobInfo{
 		Key:          key,
 		Size:         totalSize,
-		ETag:         fmt.Sprintf("\"%x\"", hasher.Sum(nil)),
+		ETag:         etag,
 		LastModified: statInfo.ModTime().UTC(),
 		ContentType:  contentType,
 		Metadata:     normMeta,
@@ -485,6 +500,84 @@ func (l *LocalBlobStore) AbortChunkedUpload(ctx context.Context, key string, bac
 	defer l.mu.Unlock()
 	_ = os.RemoveAll(l.chunkUploadDir(backendUploadID))
 	return nil
+}
+
+// CleanupStaleUploads removes abandoned chunked-upload staging directories older than maxAge.
+func (l *LocalBlobStore) CleanupStaleUploads(ctx context.Context, maxAge time.Duration) (int, error) {
+	if maxAge <= 0 {
+		return 0, nil
+	}
+
+	chunksRoot := filepath.Join(l.baseDir, "_uploads", "chunks")
+	entries, err := os.ReadDir(chunksRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	now := time.Now()
+	removed := 0
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		if !entry.IsDir() {
+			continue
+		}
+
+		uploadDir := filepath.Join(chunksRoot, entry.Name())
+		latest, err := latestDirActivity(uploadDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return removed, err
+		}
+		if now.Sub(latest) <= maxAge {
+			continue
+		}
+
+		l.mu.Lock()
+		latest, err = latestDirActivity(uploadDir)
+		if err == nil && time.Since(latest) > maxAge {
+			if rmErr := os.RemoveAll(uploadDir); rmErr != nil {
+				l.mu.Unlock()
+				return removed, rmErr
+			}
+			removed++
+		}
+		l.mu.Unlock()
+	}
+
+	return removed, nil
+}
+
+func latestDirActivity(dir string) (time.Time, error) {
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		return time.Time{}, err
+	}
+	latest := dirInfo.ModTime()
+
+	children, err := os.ReadDir(dir)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, child := range children {
+		info, err := child.Info()
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return time.Time{}, err
+		}
+		if info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+	}
+	return latest, nil
 }
 
 func (l *LocalBlobStore) ListPrefixes(ctx context.Context, prefix string) ([]string, error) {
@@ -575,17 +668,21 @@ func (l *LocalBlobStore) chunkUploadDir(uploadID string) string {
 }
 
 func (l *LocalBlobStore) buildBlobInfo(key, filePath string, info fs.FileInfo) (*BlobInfo, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	etag, err := computeFileMD5ETag(f)
-	if err != nil {
-		return nil, err
-	}
 	meta := readLocalMeta(filePath + metaSidecarSuffix)
+	etag, ok := cachedETagIfValid(meta, info)
+	if !ok {
+		f, err := os.Open(filePath)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+
+		etag, err = computeFileMD5ETag(f)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &BlobInfo{
 		Key:          key,
 		Size:         info.Size(),
@@ -594,6 +691,13 @@ func (l *LocalBlobStore) buildBlobInfo(key, filePath string, info fs.FileInfo) (
 		ContentType:  meta.ContentType,
 		Metadata:     normalizeMetadata(meta.Metadata),
 	}, nil
+}
+
+func cachedETagIfValid(meta localBlobMeta, info fs.FileInfo) (string, bool) {
+	if meta.ETag != "" && meta.Size == info.Size() && meta.MTimeUnixNano == info.ModTime().UnixNano() {
+		return meta.ETag, true
+	}
+	return "", false
 }
 
 func (l *LocalBlobStore) cleanupEmptyParentDirs(dir string) {
@@ -632,6 +736,9 @@ func readLocalMeta(metaPath string) localBlobMeta {
 	if parsed.Metadata != nil {
 		meta.Metadata = parsed.Metadata
 	}
+	meta.ETag = parsed.ETag
+	meta.Size = parsed.Size
+	meta.MTimeUnixNano = parsed.MTimeUnixNano
 	return meta
 }
 
