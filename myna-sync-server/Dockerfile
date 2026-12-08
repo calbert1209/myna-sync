@@ -24,6 +24,7 @@ COPY --from=builder /app/myna-sync-server /app/myna-sync-server
 USER 1000:1000
 
 ENV PORT=8080
+ENV LOCAL_STORAGE_DIR=/data
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
