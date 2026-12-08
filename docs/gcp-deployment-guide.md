@@ -76,18 +76,18 @@ export SERVICE_ACCOUNT_NAME="myna-sync-server-sa" # Optional (default: myna-sync
 ## 4. Deployment Options
 
 Choose **one** of the following paths:
-- **Option A (Recommended)**: Run [`myna-sync-server/deploy/deploy.sh`](../myna-sync-server/deploy/deploy.sh) for a fully automated, idempotent setup.
+- **Option A (Recommended)**: Run [`myna-sync-server/deploy/gcp/deploy.sh`](../myna-sync-server/deploy/gcp/deploy.sh) for a fully automated, idempotent setup.
 - **Option B**: Execute the step-by-step manual `gcloud` commands (useful when customizing Artifact Registry, VPC, or debugging individual steps).
-- **Option C**: Use the declarative Knative manifest [`myna-sync-server/deploy/service.yaml`](../myna-sync-server/deploy/service.yaml) after provisioning infrastructure.
+- **Option C**: Use the declarative Knative manifest [`myna-sync-server/deploy/gcp/service.yaml`](../myna-sync-server/deploy/gcp/service.yaml) after provisioning infrastructure.
 
 ---
 
 ### Option A: Automated Deployment (`deploy.sh`)
 
-[`deploy.sh`](../myna-sync-server/deploy/deploy.sh) enables the required APIs, creates/configures the GCS bucket with versioning and lifecycle rules, creates the service account and IAM bindings, provisions Secret Manager secrets, builds the Docker image via Cloud Build, and deploys to Cloud Run.
+[`deploy.sh`](../myna-sync-server/deploy/gcp/deploy.sh) enables the required APIs, creates/configures the GCS bucket with versioning and lifecycle rules, creates the service account and IAM bindings, provisions Secret Manager secrets, builds the Docker image via Cloud Build, and deploys to Cloud Run.
 
 ```bash
-cd myna-sync-server/deploy
+cd myna-sync-server/deploy/gcp
 chmod +x ./deploy.sh
 ./deploy.sh
 ```
@@ -214,7 +214,7 @@ gcloud run deploy "${SERVICE_NAME}" \
 
 ### Option C: Declarative Knative Spec (`service.yaml`)
 
-If you already provisioned the bucket, service account, secrets, and image (Steps 1–5 above), you can deploy declaratively using [`myna-sync-server/deploy/service.yaml`](../myna-sync-server/deploy/service.yaml):
+If you already provisioned the bucket, service account, secrets, and image (Steps 1–5 above), you can deploy declaratively using [`myna-sync-server/deploy/gcp/service.yaml`](../myna-sync-server/deploy/gcp/service.yaml):
 
 1. Replace the placeholders in `service.yaml`:
    - `REGION_PLACEHOLDER` → `${REGION}`
@@ -223,7 +223,7 @@ If you already provisioned the bucket, service account, secrets, and image (Step
    - `BUCKET_NAME_PLACEHOLDER` → `${BUCKET_NAME}`
 2. Apply the spec:
    ```bash
-   gcloud run services replace myna-sync-server/deploy/service.yaml --region="${REGION}"
+   gcloud run services replace myna-sync-server/deploy/gcp/service.yaml --region="${REGION}"
    gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
      --region="${REGION}" \
      --member="allUsers" \

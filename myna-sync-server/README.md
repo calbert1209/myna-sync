@@ -13,23 +13,29 @@ Lightweight, cloud-agnostic Go sync gateway for **Myna-Sync** (`myna-sync-plugin
   - Chunked uploads (`POST /v1/vaults/{vaultId}/uploads` → `PUT .../parts/{partNumber}` → `POST .../complete` / `DELETE ...`): Stateless HMAC-sealed `uploadId` tokens with backend assembly (`Compose` on GCS, Multipart on S3, file append on local disk).
 - **Stateless Bearer Authentication & Revocation**: HMAC-SHA256 signed tokens (`Authorization: Bearer <token>`) with `token mint` / `token revoke` CLI commands and TTL-cached revocation checks via `_system/revoked.json`.
 - **Timestamp & Metadata Preservation**: Preserves `X-Myna-Mtime-Cli` and `X-Myna-Ctime-Cli` alongside `mtimeSvr` for millisecond-accurate Obsidian sync.
-- **Cloud Run Ready**: Graceful `SIGTERM`/`SIGINT` shutdown, `256Mi`-friendly streaming I/O, Obsidian CORS headers, and multi-stage `Dockerfile`.
+- **HTTP & Tunnel Hardening**: Graceful `SIGTERM`/`SIGINT` shutdown, `http.Server` timeouts, non-root `Dockerfile` (`ENV LOCAL_STORAGE_DIR=/data`, built-in `healthcheck` CLI probe), opt-in trusted proxy IP extraction, failed-auth rate limiting, privacy-safe access logs, and `256Mi`-friendly streaming I/O.
 
 ---
 
 ## Environment Variables
 
-### Core & Auth
+### Core, Auth & Hardening
 | Variable | Default | Description |
 | :--- | :--- | :--- |
+| `BIND_HOST` | *(empty — all interfaces)* | Optional bind host (e.g., `127.0.0.1` for bare-metal local runs) |
 | `PORT` | `8080` | HTTP listen port |
 | `STORAGE_BACKEND` | `local` | `BlobStore` driver: `local`, `gcs`, or `s3` |
 | `MYNA_AUTH_SECRET` | *(required)* | HMAC-SHA256 secret used to sign and verify Bearer tokens |
 | `MYNA_UPLOAD_SECRET` | *(falls back / recommended)* | HMAC-SHA256 secret used to seal stateless chunked `uploadId` tokens |
+| `TRUST_PROXY_HEADERS` | `false` | Extract client IP from `CF-Connecting-IP`, `X-Forwarded-For`, or `X-Real-IP` |
+| `AUTH_FAIL_RATE_PER_MIN` | `20` | Failed-auth (`401`) token bucket refill rate per minute per IP (`0` disables) |
+| `AUTH_FAIL_BURST` | `30` | Failed-auth burst allowance per IP before returning `429` |
+| `LOG_HEALTHCHECKS` | `false` | Log successful `200 OK` `GET /_health` probes |
 
 ### Storage Backends
 - **`STORAGE_BACKEND=local`**:
-  - `LOCAL_STORAGE_DIR` (default `./data`)
+  - `LOCAL_STORAGE_DIR` (default `./data` on bare metal; `/data` inside the container image)
+  - `LOCAL_UPLOAD_CLEANUP_TTL` (default `24h`; purges stale `_uploads/chunks/<id>` dirs, `0` disables)
 - **`STORAGE_BACKEND=gcs`**:
   - `GCS_BUCKET_NAME` (required; authenticates via Application Default Credentials / Workload Identity)
 - **`STORAGE_BACKEND=s3`** (AWS S3, Cloudflare R2, Backblaze B2, MinIO):
@@ -109,11 +115,25 @@ go test -v -count=1 ./...
 
 ---
 
+## Local Home-Network Deployment (Docker Compose + Tunnel)
+
+Self-host `myna-sync-server` on a home server, Raspberry Pi, or NAS and expose it externally via Cloudflare Tunnel, Tailscale Funnel, or a reverse proxy. See [`docs/local-deployment-guide.md`](../docs/local-deployment-guide.md) and [`deploy/local/README.md`](./deploy/local/README.md). Quickstart:
+
+```bash
+cd myna-sync-server/deploy/local
+./manage.sh init
+./manage.sh up
+./manage.sh verify
+./manage.sh token mint --user alice
+```
+
+---
+
 ## GCP Cloud Run Deployment
 
-See [`deploy/README.md`](./deploy/README.md) for full instructions. Quick deploy:
+See [`deploy/gcp/README.md`](./deploy/gcp/README.md) and [`docs/gcp-deployment-guide.md`](../docs/gcp-deployment-guide.md) for full instructions. Quick deploy:
 ```bash
-cd myna-sync-server/deploy
+cd myna-sync-server/deploy/gcp
 export PROJECT_ID="your-gcp-project-id"
 export REGION="us-central1"
 export BUCKET_NAME="your-obsidian-vault-bucket"
