@@ -1,5 +1,9 @@
+.git/
 data/
+deploy/local/data/
+deploy/local/.env
+.env
+*.log
 myna-sync-server
 *.exe
-.git
 .DS_Store
