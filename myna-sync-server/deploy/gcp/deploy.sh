@@ -13,7 +13,7 @@ SA_EMAIL="${SERVICE_ACCOUNT_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 IMAGE_URI="gcr.io/${PROJECT_ID}/${SERVICE_NAME}:latest"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SERVER_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SERVER_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
