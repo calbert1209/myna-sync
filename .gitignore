@@ -5,7 +5,7 @@ remotely-sync/
 
 # Local agent scratch & temporary plans
 .scratch/
-.agent/scratch/
+.agent/
 *_scratch.md
 
 # Go build outputs
