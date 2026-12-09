@@ -56,8 +56,9 @@ export STORAGE_BACKEND=local
 export LOCAL_STORAGE_DIR=./data
 export MYNA_AUTH_SECRET="dev-auth-secret-change-me"
 export MYNA_UPLOAD_SECRET="dev-upload-secret-change-me"
-go run .
+go run -tags localonly .
 ```
+*(Pass `-tags localonly`—or `BUILD_TAGS=localonly` in Docker builds—for a fast, Go-stdlib-only build without GCS/S3 SDK dependencies. Omit `-tags localonly` when using `STORAGE_BACKEND=gcs` or `s3`.)*
 
 ### Run Locally (`STORAGE_BACKEND=gcs`)
 ```bash
@@ -111,6 +112,10 @@ go run . token revoke --jti <token-id>
 cd myna-sync-server
 go vet ./...
 go test -v -count=1 ./...
+
+# Verify stdlib-only localonly build & tests
+go vet -tags localonly ./...
+go test -tags localonly -v -count=1 ./...
 ```
 
 ---

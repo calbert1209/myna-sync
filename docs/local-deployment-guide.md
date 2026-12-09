@@ -79,6 +79,9 @@ chmod +x ./manage.sh
 ```
 Wait until `./manage.sh status` shows `(healthy)`.
 
+> [!NOTE]
+> `docker-compose.yml` passes `BUILD_TAGS=localonly` by default so Docker builds `myna-sync-server` using only the Go standard library (`STORAGE_BACKEND=local`), skipping external Go module downloads and cloud SDK compilation for fast, low-disk builds. To include GCS/S3 drivers instead, set `MYNA_BUILD_TAGS=""` in your environment before running `./manage.sh up`.
+
 ### Step 3: Verify Locally Before Connecting a Tunnel
 ```bash
 ./manage.sh verify
@@ -216,4 +219,6 @@ If you are an **AI agent** deploying `myna-sync-server` locally for a user:
 | Container exits with `permission denied` on `/data` | Host `LOCAL_DATA_DIR` UID/GID doesn't match `MYNA_UID`/`MYNA_GID` | Run `chown -R $(id -u):$(id -g) <LOCAL_DATA_DIR>`, verify `MYNA_UID`/`MYNA_GID` in `.env`, and run `./manage.sh up`. |
 | `./manage.sh verify https://...` fails with HTML `200`/`302` or `403` | Cloudflare Access / Zero-Trust login prompt or WAF blocking `/v1/*` | Bypass interactive Access rules for `/v1/*` and `/_health`; rely on `Authorization: Bearer` auth. |
 | Client receives `429 rate_limited` | Repeated `401` auth failures exceeded `AUTH_FAIL_BURST` | Fix the client's Bearer token, wait for bucket refill (`AUTH_FAIL_RATE_PER_MIN`), or adjust limits in `.env`. |
+| `no space left on device` during `docker compose build` | Docker Linux VM disk is full (common on macOS Docker Desktop/Colima) or cloud SDK build ran | Check VM disk with `docker system df` and `docker run --rm alpine df -h /`; reclaim space with `docker builder prune -af` / `docker system prune -a` or raise the Docker VM disk limit. Ensure `BUILD_TAGS=localonly` (default) is active so cloud SDKs are skipped. |
+| SSH / terminal exits immediately when `./manage.sh` fails | Script was sourced with `. ./manage.sh ...` instead of executed directly | Run `./manage.sh up` (without a leading `. `); `manage.sh` uses `set -euo pipefail`, which exits the current shell if sourced. |
 | All remote requests appear from `127.0.0.1` in logs | `TRUST_PROXY_HEADERS=false` or tunnel doesn't forward `CF-Connecting-IP`/`X-Forwarded-For` | Ensure `TRUST_PROXY_HEADERS=true` in `.env` and verify your tunnel/proxy forwards client IP headers. |

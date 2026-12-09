@@ -238,6 +238,9 @@ func TestLocalBlobStore(t *testing.T) {
 }
 
 func TestS3BlobStore(t *testing.T) {
+	if !cloudBackendsEnabled {
+		t.Skip("cloud storage backends disabled in localonly build")
+	}
 	ctx := context.Background()
 	mock := newMockS3Server("test-bucket")
 	ts := httptest.NewServer(mock)
@@ -410,6 +413,9 @@ func TestS3BlobStore(t *testing.T) {
 }
 
 func TestGCSBlobStore(t *testing.T) {
+	if !cloudBackendsEnabled {
+		t.Skip("cloud storage backends disabled in localonly build")
+	}
 	ctx := context.Background()
 	const bucket = "myna-test-bucket"
 	mock := newMockGCSBlobServer(bucket)

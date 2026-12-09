@@ -3,6 +3,8 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+      args:
+        BUILD_TAGS: "${MYNA_BUILD_TAGS:-localonly}"
     image: myna-sync-server:local
     container_name: myna-sync-server
     restart: unless-stopped

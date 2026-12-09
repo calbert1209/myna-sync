@@ -1,3 +1,5 @@
+//go:build !localonly
+
 package storage
 
 import (
@@ -18,6 +20,7 @@ import (
 )
 
 const (
+	cloudBackendsEnabled  = true
 	gcsChunkStagingPrefix = "_uploads/chunks/"
 	maxGCSComposeParts    = 32
 )

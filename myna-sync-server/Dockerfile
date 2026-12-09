@@ -1,14 +1,20 @@
 # Multi-stage Dockerfile for GCP Cloud Run and local Docker Compose deployment
 FROM golang:1.22-alpine AS builder
 
+ARG BUILD_TAGS=""
+
 WORKDIR /app
 
 COPY go.mod go.sum ./
-RUN go mod download
+RUN if [ "${BUILD_TAGS}" != "localonly" ]; then go mod download; fi
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o myna-sync-server .
+RUN if [ -n "${BUILD_TAGS}" ]; then \
+      CGO_ENABLED=0 GOOS=linux go build -tags "${BUILD_TAGS}" -ldflags="-w -s" -o myna-sync-server .; \
+    else \
+      CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o myna-sync-server .; \
+    fi
 
 FROM alpine:latest
 
