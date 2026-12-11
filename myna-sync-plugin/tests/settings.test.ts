@@ -580,10 +580,30 @@ describe("settings UI and vault management", () => {
 
     const passwordSetting = findSetting("Encryption Password");
     await passwordSetting.secrets[0].triggerChange("e2ee-pass");
+    const passwordModal = openedModals.at(-1)?.modal;
+    assert.ok(passwordModal instanceof settingsModule.ChangePasswordModal);
+    await passwordModal.checkPromise;
+    const switchBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .find((b) => b.text.startsWith("Switch Password Only"));
+    assert.ok(switchBtn, "Switch Password Only button should exist");
+    await switchBtn.triggerClick();
     assert.equal(harness.plugin.settings.passwordSecretId, "e2ee-pass");
     assert.equal(harness.plugin.settings.encryptionMethod, "openssl-base64");
 
     await passwordSetting.secrets[0].triggerChange(null);
+    const clearModal = openedModals.at(-1)?.modal;
+    assert.ok(clearModal instanceof settingsModule.ChangePasswordModal);
+    await clearModal.checkPromise;
+    const clearSwitchBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .filter((b) => b.text.startsWith("Switch Password Only"))
+      .at(-1);
+    assert.ok(
+      clearSwitchBtn,
+      "Switch Password Only button should exist for clearing"
+    );
+    await clearSwitchBtn.triggerClick();
     assert.equal(harness.plugin.settings.passwordSecretId, "");
     assert.equal(harness.plugin.settings.encryptionMethod, "unknown");
 
@@ -821,5 +841,344 @@ describe("settings UI and vault management", () => {
     assert.deepEqual(rescheduleCalls, [60_000, 300_000, 600_000, -1]);
     assert.equal(plugin.settings.autoRunEveryMilliseconds, -1);
     assert.equal(getSavedCount(), 4);
+  });
+
+  it("should intercept Encryption Password change with ChangePasswordModal and roll back SecretComponent and settings on cancel", async () => {
+    const { app, plugin, getSavedCount } = createHarness({
+      passwordSecretId: "old-pass-secret",
+      encryptionMethod: "openssl-base64",
+    });
+
+    activeHandler = async (req) => {
+      if (req.method === "GET" && req.url.endsWith("/v1/vaults")) {
+        return {
+          status: 200,
+          text: JSON.stringify({ vaults: [{ id: "default", createdAt: "" }] }),
+        };
+      }
+      if (req.method === "GET" && req.url.includes("/objects")) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            objects: [{ key: "abc", size: 10 }],
+            truncated: false,
+          }),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const passwordSetting = findSetting("Encryption Password");
+    const secretComp = passwordSetting.secrets[0];
+    assert.ok(secretComp, "Encryption Password SecretComponent should exist");
+    assert.equal(secretComp.value, "old-pass-secret");
+
+    await secretComp.triggerChange("new-pass-secret");
+
+    // Must not persist immediately
+    assert.equal(plugin.settings.passwordSecretId, "old-pass-secret");
+    assert.equal(plugin.settings.encryptionMethod, "openssl-base64");
+    assert.equal(getSavedCount(), 0);
+
+    // ChangePasswordModal should be open
+    assert.equal(openedModals.length, 1);
+    const modal = openedModals[0].modal;
+    assert.ok(modal instanceof settingsModule.ChangePasswordModal);
+    await modal.checkPromise;
+
+    const cancelBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .find((b) => b.text === "Cancel");
+    assert.ok(cancelBtn, "Cancel button should exist in ChangePasswordModal");
+
+    await cancelBtn.triggerClick();
+
+    assert.equal(openedModals[0].closed, true);
+    assert.equal(secretComp.value, "old-pass-secret");
+    assert.equal(plugin.settings.passwordSecretId, "old-pass-secret");
+    assert.equal(plugin.settings.encryptionMethod, "openssl-base64");
+    assert.equal(getSavedCount(), 0);
+  });
+
+  it("should warn cleanly in ChangePasswordModal when server endpoint or token is unconfigured", async () => {
+    const { app, plugin } = createHarness({
+      remote: {
+        endpointUrl: "",
+        authTokenSecretId: "",
+        vaultId: "default",
+      },
+      passwordSecretId: "",
+      encryptionMethod: "unknown",
+    });
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const passwordSetting = findSetting("Encryption Password");
+    await passwordSetting.secrets[0].triggerChange("e2ee-pass");
+
+    assert.equal(openedModals.length, 1);
+    const modal = openedModals[0].modal as InstanceType<
+      typeof settingsModule.ChangePasswordModal
+    >;
+    await modal.checkPromise;
+
+    // Should not attempt any HTTP requests when unconfigured
+    assert.equal(recordedRequests.length, 0);
+
+    const statusText =
+      modal.contentEl.querySelector(".myna-sync-modal-status")?.textContent ??
+      "";
+    assert.ok(
+      statusText.toLowerCase().includes("could not be checked"),
+      `Expected unconfigured warning in status text, got: ${statusText}`
+    );
+  });
+
+  it("should wipe remote vault, recreate vault marker, clear local prevSync for current vault, save settings, and trigger sync", async () => {
+    const { app, plugin, getSavedCount } = createHarness({
+      remote: {
+        endpointUrl: "https://sync.example.com",
+        authTokenSecretId: "myna-token",
+        vaultId: "work-vault",
+      },
+      passwordSecretId: "",
+      encryptionMethod: "unknown",
+    });
+
+    const prevSyncStore = new Map<string, unknown>([
+      ["vault-rand-1\tdefault\tNote.md", { key: "Note.md" }],
+      ["vault-rand-1\tdefault\tOther.md", { key: "Other.md" }],
+      ["other-vault-id\tdefault\tKeep.md", { key: "Keep.md" }],
+    ]);
+    plugin.db = {
+      prevSyncRecordsTbl: {
+        keys: async () => Array.from(prevSyncStore.keys()),
+        removeItems: async (keys: string[]) => {
+          for (const k of keys) {
+            prevSyncStore.delete(k);
+          }
+        },
+      },
+    };
+
+    let syncRunCount = 0;
+    plugin.syncRun = async () => {
+      syncRunCount += 1;
+    };
+
+    activeHandler = async (req) => {
+      if (req.method === "GET" && req.url.endsWith("/v1/vaults")) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            vaults: [{ id: "work-vault", createdAt: "" }],
+          }),
+        };
+      }
+      if (req.method === "GET" && req.url.includes("/objects")) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            objects: [{ key: "Note.md", size: 12 }],
+            truncated: false,
+          }),
+        };
+      }
+      if (
+        req.method === "DELETE" &&
+        req.url.endsWith("/v1/vaults/work-vault")
+      ) {
+        return { status: 204 };
+      }
+      if (req.method === "POST" && req.url.endsWith("/v1/vaults")) {
+        return {
+          status: 201,
+          text: JSON.stringify({
+            id: "work-vault",
+            createdAt: "2026-12-11T00:00:00Z",
+          }),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const passwordSetting = findSetting("Encryption Password");
+    await passwordSetting.secrets[0].triggerChange("e2ee-pass");
+
+    const modal = openedModals[0].modal as InstanceType<
+      typeof settingsModule.ChangePasswordModal
+    >;
+    await modal.checkPromise;
+
+    const wipeBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .find((b) => b.text === "Wipe Remote Vault & Switch Password");
+    assert.ok(
+      wipeBtn,
+      "Wipe Remote Vault & Switch Password button should exist"
+    );
+
+    await wipeBtn.triggerClick();
+
+    assert.equal(openedModals[0].closed, true);
+    assert.equal(plugin.settings.passwordSecretId, "e2ee-pass");
+    assert.equal(plugin.settings.encryptionMethod, "openssl-base64");
+    assert.equal(getSavedCount(), 1);
+    assert.equal(syncRunCount, 1);
+
+    // prevSync for current vault cleared, other vault untouched
+    assert.deepEqual(Array.from(prevSyncStore.keys()), [
+      "other-vault-id\tdefault\tKeep.md",
+    ]);
+
+    // Verify DELETE then POST /v1/vaults
+    const deleteIdx = recordedRequests.findIndex(
+      (r) => r.method === "DELETE" && r.url.endsWith("/v1/vaults/work-vault")
+    );
+    const createIdx = recordedRequests.findIndex(
+      (r) => r.method === "POST" && r.url.endsWith("/v1/vaults")
+    );
+    assert.ok(deleteIdx >= 0, "Expected DELETE /v1/vaults/work-vault");
+    assert.ok(createIdx > deleteIdx, "Expected POST /v1/vaults after DELETE");
+  });
+
+  it("should switch password only without wiping remote vault or clearing prevSync", async () => {
+    const { app, plugin, getSavedCount } = createHarness({
+      remote: {
+        endpointUrl: "https://sync.example.com",
+        authTokenSecretId: "myna-token",
+        vaultId: "work-vault",
+      },
+      passwordSecretId: "old-pass",
+      encryptionMethod: "openssl-base64",
+    });
+
+    const prevSyncStore = new Map<string, unknown>([
+      ["vault-rand-1\tdefault\tNote.md", { key: "Note.md" }],
+    ]);
+    plugin.db = {
+      prevSyncRecordsTbl: {
+        keys: async () => Array.from(prevSyncStore.keys()),
+        removeItems: async (keys: string[]) => {
+          for (const k of keys) {
+            prevSyncStore.delete(k);
+          }
+        },
+      },
+    };
+
+    activeHandler = async (req) => {
+      if (req.method === "GET" && req.url.endsWith("/v1/vaults")) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            vaults: [{ id: "work-vault", createdAt: "" }],
+          }),
+        };
+      }
+      if (req.method === "GET" && req.url.includes("/objects")) {
+        return {
+          status: 200,
+          text: JSON.stringify({
+            objects: [{ key: "enc-key", size: 32 }],
+            truncated: false,
+          }),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const passwordSetting = findSetting("Encryption Password");
+    await passwordSetting.secrets[0].triggerChange("e2ee-pass");
+
+    const modal = openedModals[0].modal as InstanceType<
+      typeof settingsModule.ChangePasswordModal
+    >;
+    await modal.checkPromise;
+
+    const switchOnlyBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .find((b) => b.text === "Switch Password Only (Remote Already Matches)");
+    assert.ok(
+      switchOnlyBtn,
+      "Switch Password Only (Remote Already Matches) button should exist"
+    );
+
+    await switchOnlyBtn.triggerClick();
+
+    assert.equal(openedModals[0].closed, true);
+    assert.equal(plugin.settings.passwordSecretId, "e2ee-pass");
+    assert.equal(plugin.settings.encryptionMethod, "openssl-base64");
+    assert.equal(getSavedCount(), 1);
+    assert.equal(prevSyncStore.size, 1);
+    assert.equal(
+      recordedRequests.some((r) => r.method === "DELETE"),
+      false
+    );
+  });
+
+  it("should render SyncCryptoErrorModal with actionable explanation and open ChangePasswordModal on button click", async () => {
+    const { app, plugin } = createHarness({
+      passwordSecretId: "wrong-pass",
+      encryptionMethod: "openssl-base64",
+    });
+
+    const modal = new settingsModule.SyncCryptoErrorModal(
+      app as never,
+      plugin as never,
+      {
+        title: "Encryption Password Mismatch or Mixed Remote State",
+        message:
+          "Decryption failed. The configured Encryption Password does not match the remote vault, or the remote vault contains mixed encrypted and unencrypted files.",
+        cause: "wrong_password_or_mixed",
+        rawMessage: "password_or_method_not_matched_or_remote_not_encrypted",
+      }
+    );
+    modal.open();
+
+    assert.equal(openedModals.length, 1);
+    const heading = modal.contentEl.querySelector("h2")?.textContent ?? "";
+    assert.ok(heading.includes("Encryption Password Mismatch"));
+    const bodyText = modal.contentEl.textContent ?? "";
+    assert.ok(bodyText.includes("Decryption failed"));
+
+    const changeBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .find((b) => b.text === "Change Encryption Password");
+    assert.ok(changeBtn, "Change Encryption Password button should exist");
+
+    await changeBtn.triggerClick();
+    assert.equal(openedModals[0].closed, true);
+    assert.equal(openedModals.length, 2);
+    assert.ok(
+      openedModals[1].modal instanceof settingsModule.ChangePasswordModal
+    );
+    await (
+      openedModals[1].modal as InstanceType<
+        typeof settingsModule.ChangePasswordModal
+      >
+    ).checkPromise;
   });
 });

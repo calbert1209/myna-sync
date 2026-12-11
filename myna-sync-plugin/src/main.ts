@@ -20,6 +20,7 @@ import {
   resolveRuntimeSecrets,
   sanitizeSettingsForSave,
 } from "./configPersist";
+import { translateCryptoError } from "./cryptoErrors";
 import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { FakeFsEncrypt } from "./fsEncrypt";
 import { getClient } from "./fsGetter";
@@ -39,7 +40,7 @@ import {
 } from "./localdb";
 import { changeMobileStatusBar } from "./misc";
 import { DEFAULT_PROFILER_CONFIG, Profiler } from "./profiler";
-import { MynaSyncSettingTab } from "./settings";
+import { MynaSyncSettingTab, SyncCryptoErrorModal } from "./settings";
 import { syncer } from "./sync";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
@@ -296,6 +297,12 @@ export class MynaSyncPlugin extends Plugin {
 
     const errNotifyFunc = async (s: SyncTriggerSourceType, error: Error) => {
       console.error(error);
+      const translated = translateCryptoError(error);
+      if (translated !== null) {
+        getNotice(s, `${translated.title}: ${translated.message}`, 10 * 1000);
+        new SyncCryptoErrorModal(this.app, this, translated).open();
+        return;
+      }
       if (error instanceof AggregateError) {
         for (const e of error.errors) {
           getNotice(s, e.message, 10 * 1000);

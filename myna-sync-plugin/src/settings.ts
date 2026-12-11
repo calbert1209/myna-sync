@@ -19,6 +19,7 @@ import {
   type SyncTriggerSourceType,
 } from "./baseTypes";
 import { resolveRuntimeSecrets } from "./configPersist";
+import type { TranslatedCryptoError } from "./cryptoErrors";
 import { getClient } from "./fsGetter";
 import { FakeFsRemote } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
@@ -186,6 +187,270 @@ export class CreateVaultModal extends Modal {
       new Notice(t("settings_remote_connect_fail"));
       new Notice(errMsg);
       return false;
+    }
+  }
+
+  onClose(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+  }
+}
+
+export interface ChangePasswordModalOptions {
+  previousSecretId: string;
+  newSecretId: string;
+  onCancel?: () => void;
+  onCompleted?: (result: {
+    action: "wipe" | "switch_only";
+    newSecretId: string;
+  }) => void | Promise<void>;
+}
+
+type RemoteVaultInspectResult =
+  | { status: "unconfigured" }
+  | { status: "empty"; vaultId: string; remoteClient: FakeFsRemote }
+  | { status: "non_empty"; vaultId: string; remoteClient: FakeFsRemote }
+  | { status: "error"; error: unknown };
+
+export class ChangePasswordModal extends Modal {
+  readonly plugin: MynaSyncPluginLike;
+  readonly options: ChangePasswordModalOptions;
+  checkPromise: Promise<void> = Promise.resolve();
+  private committed = false;
+
+  constructor(
+    app: App,
+    plugin: MynaSyncPluginLike,
+    options: ChangePasswordModalOptions
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.options = options;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+
+    contentEl.createEl("h2", { text: "Change Encryption Password" });
+    contentEl.createEl("p", {
+      text: "Changing, enabling, or clearing the encryption password changes how files and filenames are encrypted. Existing remote files encrypted with a different password (or stored unencrypted) cannot be mixed with the new setting.",
+    });
+
+    const statusEl = contentEl.createEl("p", {
+      text: "Checking remote vault status...",
+      cls: "myna-sync-modal-status",
+    });
+    const actionsEl = contentEl.createEl("div", {
+      cls: "myna-sync-modal-actions",
+    });
+
+    new Setting(contentEl).addButton((button) => {
+      button.setButtonText("Cancel");
+      button.onClick(() => {
+        this.close();
+      });
+    });
+
+    this.checkPromise = this.loadRemoteStateAndRender(statusEl, actionsEl);
+  }
+
+  private async inspectRemoteVault(): Promise<RemoteVaultInspectResult> {
+    const endpointUrl = this.plugin.settings.remote?.endpointUrl?.trim() ?? "";
+    const authTokenSecretId =
+      this.plugin.settings.remote?.authTokenSecretId?.trim() ?? "";
+    if (!endpointUrl || !authTokenSecretId) {
+      return { status: "unconfigured" };
+    }
+
+    try {
+      const resolved = resolveRuntimeSecrets(this.app.secretStorage, {
+        ...this.plugin.settings,
+        passwordSecretId: "",
+      });
+      if (!resolved.remote?.authToken) {
+        return { status: "unconfigured" };
+      }
+      const remoteClient = new FakeFsRemote(ensureRemoteConfig(resolved));
+      const vaultId = await remoteClient.ensureVault();
+      const objects = await remoteClient.walkPartial();
+      if (objects.length > 0) {
+        return { status: "non_empty", vaultId, remoteClient };
+      }
+      return { status: "empty", vaultId, remoteClient };
+    } catch (error) {
+      return { status: "error", error };
+    }
+  }
+
+  private async applyNewPasswordSetting(): Promise<void> {
+    const { newSecretId } = this.options;
+    this.plugin.settings.passwordSecretId = newSecretId;
+    this.plugin.settings.encryptionMethod =
+      newSecretId !== "" ? "openssl-base64" : "unknown";
+    await this.plugin.saveSettings();
+  }
+
+  private async loadRemoteStateAndRender(
+    statusEl: HTMLElement,
+    actionsEl: HTMLElement
+  ): Promise<void> {
+    const result = await this.inspectRemoteVault();
+    actionsEl.empty();
+
+    if (result.status === "non_empty") {
+      statusEl.setText(
+        `Remote vault "${result.vaultId}" currently contains files. Choose how to proceed:`
+      );
+      new Setting(actionsEl)
+        .addButton((button) => {
+          button.setButtonText("Wipe Remote Vault & Switch Password");
+          button.setCta();
+          button.onClick(async () => {
+            try {
+              await result.remoteClient.deleteVault(result.vaultId);
+              await result.remoteClient.createVault(result.vaultId);
+              await clearAllPrevSyncRecordByVault(
+                this.plugin.db,
+                this.plugin.vaultRandomID
+              );
+              await this.applyNewPasswordSetting();
+              this.committed = true;
+              this.close();
+              await this.options.onCompleted?.({
+                action: "wipe",
+                newSecretId: this.options.newSecretId,
+              });
+              await this.plugin.syncRun("manual");
+            } catch (err) {
+              new Notice(`Failed to wipe remote vault: ${err}`);
+            }
+          });
+        })
+        .addButton((button) => {
+          button.setButtonText("Switch Password Only (Remote Already Matches)");
+          button.onClick(async () => {
+            await this.applyNewPasswordSetting();
+            this.committed = true;
+            this.close();
+            await this.options.onCompleted?.({
+              action: "switch_only",
+              newSecretId: this.options.newSecretId,
+            });
+          });
+        });
+      return;
+    }
+
+    if (result.status === "empty") {
+      statusEl.setText(
+        `Remote vault "${result.vaultId}" is empty. You can safely switch the encryption password.`
+      );
+      new Setting(actionsEl).addButton((button) => {
+        button.setButtonText("Switch Password Only (Remote Already Matches)");
+        button.setCta();
+        button.onClick(async () => {
+          await this.applyNewPasswordSetting();
+          this.committed = true;
+          this.close();
+          await this.options.onCompleted?.({
+            action: "switch_only",
+            newSecretId: this.options.newSecretId,
+          });
+        });
+      });
+      return;
+    }
+
+    const warningMsg =
+      result.status === "unconfigured"
+        ? "Remote state could not be checked because the server endpoint or token is not configured. Switching passwords without matching the remote vault will cause sync decryption errors."
+        : `Remote state could not be checked (${result.error}). Switching passwords without matching the remote vault will cause sync decryption errors.`;
+    statusEl.setText(warningMsg);
+
+    new Setting(actionsEl).addButton((button) => {
+      button.setButtonText("Switch Password Only");
+      button.setCta();
+      button.onClick(async () => {
+        await this.applyNewPasswordSetting();
+        this.committed = true;
+        this.close();
+        await this.options.onCompleted?.({
+          action: "switch_only",
+          newSecretId: this.options.newSecretId,
+        });
+      });
+    });
+  }
+
+  onClose(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    if (!this.committed) {
+      this.options.onCancel?.();
+    }
+  }
+}
+
+export class SyncCryptoErrorModal extends Modal {
+  readonly plugin: MynaSyncPluginLike;
+  readonly translated: TranslatedCryptoError;
+
+  constructor(
+    app: App,
+    plugin: MynaSyncPluginLike,
+    translated: TranslatedCryptoError
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.translated = translated;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+
+    contentEl.createEl("h2", { text: this.translated.title });
+    contentEl.createEl("p", {
+      text: this.translated.message,
+      cls: "myna-sync-crypto-error-message",
+    });
+
+    const setting = new Setting(contentEl)
+      .addButton((button) => {
+        button.setButtonText("Change Encryption Password");
+        button.setCta();
+        button.onClick(() => {
+          this.close();
+          const currentSecretId = this.plugin.settings.passwordSecretId ?? "";
+          new ChangePasswordModal(this.app, this.plugin, {
+            previousSecretId: currentSecretId,
+            newSecretId: currentSecretId,
+          }).open();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText("Close");
+        button.onClick(() => {
+          this.close();
+        });
+      });
+
+    const appWithSetting = this.app as unknown as {
+      setting?: { open?: () => void; openTabById?: (id: string) => void };
+    };
+    if (
+      typeof appWithSetting.setting?.open === "function" &&
+      typeof appWithSetting.setting?.openTabById === "function"
+    ) {
+      setting.addButton((button) => {
+        button.setButtonText("Open Plugin Settings");
+        button.onClick(() => {
+          this.close();
+          appWithSetting.setting?.open?.();
+          appWithSetting.setting?.openTabById?.(this.plugin.manifest.id);
+        });
+      });
     }
   }
 
@@ -397,17 +662,26 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(basicDiv)
       .setName(t("settings_password"))
       .setDesc(t("settings_password_desc"))
-      .addComponent((el) =>
-        new SecretComponent(this.app, el)
-          .setValue(this.plugin.settings.passwordSecretId ?? "")
-          .onChange(async (value) => {
-            const secretId = value?.trim() ?? "";
-            this.plugin.settings.passwordSecretId = secretId;
-            this.plugin.settings.encryptionMethod =
-              secretId !== "" ? "openssl-base64" : "unknown";
-            await this.plugin.saveSettings();
-          })
-      );
+      .addComponent((el) => {
+        const secretComp = new SecretComponent(this.app, el).setValue(
+          this.plugin.settings.passwordSecretId ?? ""
+        );
+        secretComp.onChange((value) => {
+          const newSecretId = value?.trim() ?? "";
+          const previousSecretId = this.plugin.settings.passwordSecretId ?? "";
+          if (newSecretId === previousSecretId) {
+            return;
+          }
+          new ChangePasswordModal(this.app, this.plugin, {
+            previousSecretId,
+            newSecretId,
+            onCancel: () => {
+              secretComp.setValue(previousSecretId);
+            },
+          }).open();
+        });
+        return secretComp;
+      });
 
     new Setting(basicDiv)
       .setName(t("settings_autorun"))
