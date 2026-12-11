@@ -40,6 +40,7 @@ export interface MynaSyncPluginLike extends Plugin {
   appContainerObserver?: MutationObserver;
   saveSettings(): Promise<void>;
   syncRun(triggerSource?: SyncTriggerSourceType): Promise<void>;
+  rescheduleAutoSync(intervalMs: number): void;
   updateLastSyncMsg(
     s: SyncTriggerSourceType | undefined,
     syncStatus: "not_syncing" | "syncing",
@@ -421,27 +422,10 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         dropdown
           .setValue(`${this.plugin.settings.autoRunEveryMilliseconds ?? -1}`)
           .onChange(async (val: string) => {
-            const realVal = Number.parseInt(val);
+            const realVal = Number.parseInt(val, 10);
             this.plugin.settings.autoRunEveryMilliseconds = realVal;
             await this.plugin.saveSettings();
-            if (
-              (realVal === undefined || realVal === null || realVal <= 0) &&
-              this.plugin.autoRunIntervalID !== undefined
-            ) {
-              window.clearInterval(this.plugin.autoRunIntervalID);
-              this.plugin.autoRunIntervalID = undefined;
-            } else if (
-              realVal !== undefined &&
-              realVal !== null &&
-              realVal > 0
-            ) {
-              const intervalID = window.setInterval(() => {
-                console.info("auto run from settings.ts");
-                this.plugin.syncRun("auto");
-              }, realVal);
-              this.plugin.autoRunIntervalID = intervalID;
-              this.plugin.registerInterval(intervalID);
-            }
+            this.plugin.rescheduleAutoSync(realVal);
           });
       });
 

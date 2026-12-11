@@ -476,6 +476,7 @@ describe("settings UI and vault management", () => {
         savedCount += 1;
       },
       syncRun: async () => {},
+      rescheduleAutoSync: (_intervalMs: number) => {},
       updateLastSyncMsg: () => {},
       getVaultBasePath: () => "/tmp/vault",
       registerInterval: () => 0,
@@ -793,5 +794,32 @@ describe("settings UI and vault management", () => {
     await dropdown.triggerChange("keep_newer");
     assert.equal(plugin.settings.conflictAction, "keep_newer");
     assert.equal(getSavedCount(), 1);
+  });
+
+  it("should delegate auto-run schedule changes to plugin.rescheduleAutoSync without leaking intervals", async () => {
+    const { app, plugin, getSavedCount } = createHarness();
+    const rescheduleCalls: number[] = [];
+    plugin.rescheduleAutoSync = (intervalMs: number) => {
+      rescheduleCalls.push(intervalMs);
+    };
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const autoRunSetting = findSetting("Schedule For Auto Run");
+    const dropdown = autoRunSetting.dropdowns[0];
+    assert.ok(dropdown, "Schedule For Auto Run dropdown should exist");
+
+    await dropdown.triggerChange(`${1000 * 60 * 1}`);
+    await dropdown.triggerChange(`${1000 * 60 * 5}`);
+    await dropdown.triggerChange(`${1000 * 60 * 10}`);
+    await dropdown.triggerChange("-1");
+
+    assert.deepEqual(rescheduleCalls, [60_000, 300_000, 600_000, -1]);
+    assert.equal(plugin.settings.autoRunEveryMilliseconds, -1);
+    assert.equal(getSavedCount(), 4);
   });
 });

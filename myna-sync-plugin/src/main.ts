@@ -772,18 +772,28 @@ export class MynaSyncPlugin extends Plugin {
     this.vaultRandomID = vaultRandomID;
   }
 
+  /**
+   * Clear any active auto-sync interval and schedule a new one when `intervalMs > 0`.
+   */
+  rescheduleAutoSync(intervalMs: number) {
+    if (this.autoRunIntervalID !== undefined) {
+      window.clearInterval(this.autoRunIntervalID);
+      this.autoRunIntervalID = undefined;
+    }
+    if (intervalMs > 0) {
+      const intervalID = window.setInterval(() => {
+        this.syncRun("auto");
+      }, intervalMs);
+      this.autoRunIntervalID = intervalID;
+      this.registerInterval(intervalID);
+    }
+  }
+
   enableAutoSyncIfSet() {
-    if (
-      this.settings.autoRunEveryMilliseconds !== undefined &&
-      this.settings.autoRunEveryMilliseconds !== null &&
-      this.settings.autoRunEveryMilliseconds > 0
-    ) {
+    const intervalMs = this.settings.autoRunEveryMilliseconds;
+    if (intervalMs !== undefined && intervalMs !== null && intervalMs > 0) {
       this.app.workspace.onLayoutReady(() => {
-        const intervalID = window.setInterval(() => {
-          this.syncRun("auto");
-        }, this.settings.autoRunEveryMilliseconds);
-        this.autoRunIntervalID = intervalID;
-        this.registerInterval(intervalID);
+        this.rescheduleAutoSync(intervalMs);
       });
     }
   }
