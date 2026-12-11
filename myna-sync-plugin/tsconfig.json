@@ -14,5 +14,6 @@
     "isolatedModules": true,
     "lib": ["dom", "es5", "scripthost", "es2015", "webworker"]
   },
-  "include": ["**/*.ts"]
+  "include": ["**/*.ts"],
+  "exclude": ["e2e", "wdio.conf.mts"]
 }
