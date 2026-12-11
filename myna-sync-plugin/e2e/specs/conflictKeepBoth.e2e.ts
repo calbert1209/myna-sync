@@ -15,9 +15,13 @@ import {
   writeVaultFile,
 } from "../helpers/vaultSetup";
 
-const CONFLICT_COPY_RE = /^Note \(conflict \d{4}-\d{2}-\d{2}-\d{6}\)\.md$/;
-const DAILY_CONFLICT_RE =
-  /^2026-12-11 \(conflict \d{4}-\d{2}-\d{2}-\d{6}\)\.md$/;
+const CONFLICT_SUFFIX_SOURCE = String.raw`\(conflict \d{4}-\d{2}-\d{2}-\d{6}\)`;
+const CONFLICT_SUFFIX_GLOBAL_RE = new RegExp(CONFLICT_SUFFIX_SOURCE, "g");
+const conflictCopyRegex = (baseName: string): RegExp =>
+  new RegExp(`^${baseName} ${CONFLICT_SUFFIX_SOURCE}\\.md$`);
+
+const CONFLICT_COPY_RE = conflictCopyRegex("Note");
+const DAILY_CONFLICT_RE = conflictCopyRegex("2026-12-11");
 
 function uniqueVaultId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(4).toString("hex")}`;
@@ -236,7 +240,7 @@ describe("Issue #26: Non-Destructive Conflict Resolution (Keep Both)", () => {
 
     // Every conflict file must match single `(conflict YYYY-MM-DD-HHMMSS)` — never `(conflict ...)(conflict ...)`
     for (const fileName of diskFilesB) {
-      const matches = fileName.match(/\(conflict \d{4}-\d{2}-\d{2}-\d{6}\)/g);
+      const matches = fileName.match(CONFLICT_SUFFIX_GLOBAL_RE);
       if (fileName !== "Note.md") {
         expect(CONFLICT_COPY_RE.test(fileName)).toBe(true);
         expect(matches?.length).toBe(1);

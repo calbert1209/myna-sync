@@ -41,6 +41,11 @@ export interface ConflictDropdownState {
   options: Array<{ value: string; label: string }>;
 }
 
+interface E2EWindow extends Window {
+  __mynaE2ENotices?: string[];
+  __mynaE2ENoticeObserver?: MutationObserver;
+}
+
 const vaultStates = new Map<string, VaultSessionState>();
 let activeVaultPath: string | undefined;
 
@@ -173,32 +178,18 @@ async function restoreIndexedDb(snapshot: IndexedDbSnapshot): Promise<void> {
 
   await browser.execute(
     async (dbName: string, data: IndexedDbSnapshot) => {
-      const names = Object.keys(data);
-      let db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const req = indexedDB.open(dbName);
-        req.onupgradeneeded = () => {
-          const upgradeDb = req.result;
-          for (const name of names) {
-            if (!upgradeDb.objectStoreNames.contains(name)) {
-              upgradeDb.createObjectStore(name);
-            }
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-
-      const missingStores = names.filter(
-        (n) => !db.objectStoreNames.contains(n)
-      );
-      if (missingStores.length > 0) {
-        const nextVersion = db.version + 1;
-        db.close();
-        db = await new Promise<IDBDatabase>((resolve, reject) => {
-          const req = indexedDB.open(dbName, nextVersion);
+      const openDbWithStores = (
+        storesToCreate: string[],
+        version?: number
+      ): Promise<IDBDatabase> =>
+        new Promise<IDBDatabase>((resolve, reject) => {
+          const req =
+            version === undefined
+              ? indexedDB.open(dbName)
+              : indexedDB.open(dbName, version);
           req.onupgradeneeded = () => {
             const upgradeDb = req.result;
-            for (const name of missingStores) {
+            for (const name of storesToCreate) {
               if (!upgradeDb.objectStoreNames.contains(name)) {
                 upgradeDb.createObjectStore(name);
               }
@@ -207,6 +198,17 @@ async function restoreIndexedDb(snapshot: IndexedDbSnapshot): Promise<void> {
           req.onsuccess = () => resolve(req.result);
           req.onerror = () => reject(req.error);
         });
+
+      const names = Object.keys(data);
+      let db = await openDbWithStores(names);
+
+      const missingStores = names.filter(
+        (n) => !db.objectStoreNames.contains(n)
+      );
+      if (missingStores.length > 0) {
+        const nextVersion = db.version + 1;
+        db.close();
+        db = await openDbWithStores(missingStores, nextVersion);
       }
 
       try {
@@ -413,8 +415,8 @@ export async function openConflictActionDropdownInSettings(): Promise<ConflictDr
       let displayErr: string | null = null;
       try {
         app?.setting?.activeTab?.display?.();
-      } catch (e: any) {
-        displayErr = e?.stack ?? String(e);
+      } catch (e: unknown) {
+        displayErr = e instanceof Error ? e.stack ?? e.message : String(e);
       }
       return {
         hasSetting: Boolean(app?.setting),
@@ -483,15 +485,16 @@ export async function triggerSyncAndWait(): Promise<SyncRunResult> {
   const before = await browser.execute(async (pluginId: string) => {
     const app = (window as any).app;
     const plugin = app.plugins.plugins[pluginId];
-    const w = window as any;
+    const w = window as unknown as E2EWindow;
 
     // Install a DOM observer to capture only Notice toasts added during this sync
-    w.__mynaE2ENotices = [];
+    const notices: string[] = [];
+    w.__mynaE2ENotices = notices;
     const recordNotice = (node: Node) => {
       if (node instanceof HTMLElement && node.classList.contains("notice")) {
         const text = (node.textContent ?? "").trim();
         if (text) {
-          w.__mynaE2ENotices.push(text);
+          notices.push(text);
         }
       }
     };
@@ -503,7 +506,10 @@ export async function triggerSyncAndWait(): Promise<SyncRunResult> {
     observer.observe(document.body, { childList: true, subtree: true });
     w.__mynaE2ENoticeObserver = observer;
 
-    const getTs = async (tbl: any, key: string): Promise<number | null> => {
+    const getTs = async (
+      tbl: { getItem?: (k: string) => Promise<unknown> } | undefined,
+      key: string
+    ): Promise<number | null> => {
       const val = await tbl?.getItem?.(key);
       return typeof val === "number" ? val : null;
     };
@@ -558,7 +564,7 @@ export async function triggerSyncAndWait(): Promise<SyncRunResult> {
   const after = await browser.execute(async (pluginId: string) => {
     const app = (window as any).app;
     const plugin = app.plugins.plugins[pluginId];
-    const w = window as any;
+    const w = window as unknown as E2EWindow;
     w.__mynaE2ENoticeObserver?.disconnect();
     delete w.__mynaE2ENoticeObserver;
     const notices: string[] = w.__mynaE2ENotices ?? [];
