@@ -101,10 +101,24 @@ describe("MynaSyncPlugin auto-sync scheduling", () => {
     };
   }
 
+  function createTestPlugin(autoRunEveryMilliseconds = -1) {
+    const plugin = new MynaSyncPlugin({} as never, {} as never);
+    plugin.syncRun = async () => {};
+    plugin.settings = {
+      ...plugin.settings,
+      autoRunEveryMilliseconds,
+    };
+    plugin.app = {
+      workspace: {
+        onLayoutReady: (cb: () => void) => cb(),
+      },
+    } as never;
+    return plugin;
+  }
+
   it("replaces previous interval and clears on -1 when rescheduling 1 min -> 5 min -> 10 min -> not set", () => {
     const spy = installTimerSpy();
-    const plugin = new (MynaSyncPlugin as unknown as new () => any)();
-    plugin.syncRun = async () => {};
+    const plugin = createTestPlugin();
 
     plugin.rescheduleAutoSync(60_000);
     assert.equal(spy.activeTimers.size, 1);
@@ -128,14 +142,7 @@ describe("MynaSyncPlugin auto-sync scheduling", () => {
 
   it("enableAutoSyncIfSet schedules via rescheduleAutoSync when layout is ready", () => {
     const spy = installTimerSpy();
-    const plugin = new (MynaSyncPlugin as unknown as new () => any)();
-    plugin.syncRun = async () => {};
-    plugin.settings = { autoRunEveryMilliseconds: 300_000 };
-    plugin.app = {
-      workspace: {
-        onLayoutReady: (cb: () => void) => cb(),
-      },
-    };
+    const plugin = createTestPlugin(300_000);
 
     plugin.enableAutoSyncIfSet();
     assert.equal(spy.activeTimers.size, 1);
