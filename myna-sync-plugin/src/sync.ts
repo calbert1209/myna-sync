@@ -1700,6 +1700,10 @@ const UPLOAD_DECISIONS = new Set<string>([
   "local_is_modified_then_push",
   "conflict_created_then_keep_local",
   "conflict_modified_then_keep_local",
+  "conflict_created_then_keep_both",
+  "conflict_modified_then_keep_both",
+  "conflict_created_then_smart_conflict",
+  "conflict_modified_then_smart_conflict",
 ]);
 
 /**
@@ -1769,8 +1773,8 @@ export async function syncer(
         const limits = await remoteWithLimits.fetchServerLimits();
         serverMaxFileMB = limits.maxFileMB;
         serverMaxFileBytes = limits.maxFileBytes;
-      } catch {
-        // Ignore if server limits cannot be fetched; fall back to user threshold.
+      } catch (err) {
+        console.warn("Failed to fetch server limits from /v1/me:", err);
       }
     } else if (typeof remoteWithLimits.getServerLimits === "function") {
       const limits = remoteWithLimits.getServerLimits();
@@ -1839,7 +1843,11 @@ export async function syncer(
       triggerSource,
       configDir
     );
-    if (effectiveMaxUploadBytes > 0) {
+    if (
+      effectiveMaxUploadBytes > 0 &&
+      serverMaxFileBytes !== undefined &&
+      serverMaxFileBytes > 0
+    ) {
       for (const [key, entry] of Object.entries(mixedEntityMappings)) {
         if (key === "/$@meta" || !entry.change) {
           continue;
@@ -1849,11 +1857,7 @@ export async function syncer(
           UPLOAD_DECISIONS.has(entry.decision)
         ) {
           const uploadSize = entry.local?.sizeEnc ?? entry.local?.sizeRaw ?? 0;
-          if (
-            serverMaxFileBytes !== undefined &&
-            serverMaxFileBytes > 0 &&
-            uploadSize > serverMaxFileBytes
-          ) {
+          if (uploadSize > effectiveMaxUploadBytes) {
             entry.change = false;
             entry.decision = "local_is_created_too_large_then_do_nothing";
             skippedTooLargeFiles.push(key);

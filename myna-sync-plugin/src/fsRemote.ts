@@ -219,7 +219,7 @@ function fromServerObjectToEntity(
   };
 }
 
-const MEBIBYTE = 1024 * 1024;
+export const MEBIBYTE = 1024 * 1024;
 
 export interface ServerLimits {
   maxFileMB: number | undefined;

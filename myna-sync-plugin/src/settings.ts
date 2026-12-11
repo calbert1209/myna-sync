@@ -21,7 +21,7 @@ import {
 import { resolveRuntimeSecrets } from "./configPersist";
 import type { TranslatedCryptoError } from "./cryptoErrors";
 import { getClient } from "./fsGetter";
-import { FakeFsRemote } from "./fsRemote";
+import { FakeFsRemote, MEBIBYTE } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
 import {
   type InternalDBs,
@@ -794,7 +794,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       if (serverMB === undefined || serverMB <= 0) {
         return base;
       }
-      const serverBytes = serverMB * 1024 * 1024;
+      const serverBytes = serverMB * MEBIBYTE;
       const selectedBytes = this.plugin.settings.skipSizeLargerThan ?? -1;
       const annotation = `Server limit: ${serverMB} MB.`;
       if (selectedBytes > serverBytes) {

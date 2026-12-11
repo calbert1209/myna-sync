@@ -1210,11 +1210,13 @@ describe("settings UI and vault management", () => {
     );
     tab.display();
 
+    const readDesc = (setting: StubSettingRecord): string =>
+      typeof setting.desc === "string"
+        ? setting.desc
+        : setting.desc.textContent ?? "";
+
     const skipSetting = findSetting("Skip Large Files");
-    const descText =
-      typeof skipSetting.desc === "string"
-        ? skipSetting.desc
-        : skipSetting.desc.textContent ?? "";
+    const descText = readDesc(skipSetting);
     assert.ok(
       descText.includes("Server limit: 5 MB"),
       `Expected "Server limit: 5 MB" in desc, got: ${descText}`
@@ -1225,10 +1227,7 @@ describe("settings UI and vault management", () => {
 
     // Selecting 10 MB (> 5 MB server limit) shows warning
     await dropdown.triggerChange(`${10 * 1000 * 1000}`);
-    const descAfter10 =
-      typeof skipSetting.desc === "string"
-        ? skipSetting.desc
-        : skipSetting.desc.textContent ?? "";
+    const descAfter10 = readDesc(skipSetting);
     assert.ok(
       descAfter10.toLowerCase().includes("exceeds") &&
         descAfter10.includes("5 MB"),
@@ -1237,10 +1236,7 @@ describe("settings UI and vault management", () => {
 
     // Selecting 1 MB (<= 5 MB) clears warning
     await dropdown.triggerChange(`${1 * 1000 * 1000}`);
-    const descAfter1 =
-      typeof skipSetting.desc === "string"
-        ? skipSetting.desc
-        : skipSetting.desc.textContent ?? "";
+    const descAfter1 = readDesc(skipSetting);
     assert.equal(descAfter1.toLowerCase().includes("exceeds"), false);
     assert.ok(descAfter1.includes("Server limit: 5 MB"));
 
@@ -1251,10 +1247,7 @@ describe("settings UI and vault management", () => {
     tab.display();
 
     const skipSettingUnlimited = findSetting("Skip Large Files");
-    const unlimitedDesc =
-      typeof skipSettingUnlimited.desc === "string"
-        ? skipSettingUnlimited.desc
-        : skipSettingUnlimited.desc.textContent ?? "";
+    const unlimitedDesc = readDesc(skipSettingUnlimited);
     assert.equal(unlimitedDesc.includes("0 MB"), false);
     assert.equal(unlimitedDesc.toLowerCase().includes("exceeds"), false);
   });

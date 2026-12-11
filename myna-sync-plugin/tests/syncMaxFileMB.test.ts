@@ -233,6 +233,42 @@ describe("Server maxFileMB upload limit alignment", () => {
     (globalThis as Record<string, unknown>).window = origWindow;
   });
 
+  async function runSync(
+    fsLocal: InMemoryFs,
+    fsRemote: InMemoryFs,
+    fsEncrypt: FakeFsEncrypt,
+    settingsOverrides: Partial<MynaSyncPluginSettings> = {}
+  ) {
+    const db = createInMemoryDBs();
+    const errors: Error[] = [];
+    const res = await syncer(
+      fsLocal,
+      fsRemote,
+      fsEncrypt,
+      undefined,
+      db,
+      "manual",
+      "default",
+      "vault-1",
+      ".obsidian",
+      makeSettings(settingsOverrides),
+      "0.1.0",
+      async () => {},
+      () => "",
+      () => {},
+      async () => {},
+      async (_s, err) => {
+        errors.push(err);
+      }
+    );
+    assert.equal(
+      errors.length,
+      0,
+      `Unexpected sync errors: ${errors.map((e) => e.message).join("; ")}`
+    );
+    return res;
+  }
+
   it("computes effective max upload bytes using min(user, server) and treats 0/undefined as unbounded", () => {
     assert.equal(computeEffectiveMaxUploadBytes(-1, undefined), -1);
     assert.equal(computeEffectiveMaxUploadBytes(-1, 0), -1);
@@ -251,7 +287,6 @@ describe("Server maxFileMB upload limit alignment", () => {
   });
 
   it("skips unencrypted files exceeding server maxFileMB gracefully without hitting 413", async () => {
-    const db = createInMemoryDBs();
     const fsLocal = new InMemoryFs("local");
     const fsRemote = new InMemoryFs("myna", {
       maxFileMB: 1,
@@ -265,33 +300,8 @@ describe("Server maxFileMB upload limit alignment", () => {
     // 1_048_577 bytes is > 1_048_576 (1 MiB) so it must be skipped pre-upload
     fsLocal.seedFile("over-mib.bin", 1024 * 1024 + 1);
 
-    const errors: Error[] = [];
-    const res = await syncer(
-      fsLocal,
-      fsRemote,
-      fsEncrypt,
-      undefined,
-      db,
-      "manual",
-      "default",
-      "vault-1",
-      ".obsidian",
-      makeSettings(),
-      "0.1.0",
-      async () => {},
-      () => "",
-      () => {},
-      async () => {},
-      async (_s, err) => {
-        errors.push(err);
-      }
-    );
+    const res = await runSync(fsLocal, fsRemote, fsEncrypt);
 
-    assert.equal(
-      errors.length,
-      0,
-      `Unexpected sync errors: ${errors.map((e) => e.message).join("; ")}`
-    );
     assert.equal(fsRemote.hasKey("small.md"), true);
     assert.equal(fsRemote.hasKey("under-mib.bin"), true);
     assert.equal(fsRemote.hasKey("over-mib.bin"), false);
@@ -300,7 +310,6 @@ describe("Server maxFileMB upload limit alignment", () => {
   });
 
   it("catches E2EE encryption size overhead pre-upload when plaintext is just under maxFileMB", async () => {
-    const db = createInMemoryDBs();
     const fsLocal = new InMemoryFs("local");
     const fsRemote = new InMemoryFs("myna", {
       maxFileMB: 1,
@@ -317,68 +326,30 @@ describe("Server maxFileMB upload limit alignment", () => {
     fsLocal.seedFile("boundary.bin", 1024 * 1024 - 16);
     fsLocal.seedFile("ok.md", 100);
 
-    const errors: Error[] = [];
-    const res = await syncer(
-      fsLocal,
-      fsRemote,
-      fsEncrypt,
-      undefined,
-      db,
-      "manual",
-      "default",
-      "vault-1",
-      ".obsidian",
-      makeSettings({ password: "e2ee-pass" }),
-      "0.1.0",
-      async () => {},
-      () => "",
-      () => {},
-      async () => {},
-      async (_s, err) => {
-        errors.push(err);
-      }
-    );
+    const res = await runSync(fsLocal, fsRemote, fsEncrypt, {
+      password: "e2ee-pass",
+    });
 
-    assert.equal(
-      errors.length,
-      0,
-      `Unexpected sync errors: ${errors.map((e) => e.message).join("; ")}`
-    );
     assert.deepEqual(res.skippedTooLargeFiles, ["boundary.bin"]);
     assert.equal((await fsEncrypt.walk()).length, 1);
   });
 
-  it("does not skip files when server returns maxFileMB: 0 (unlimited)", async () => {
-    const db = createInMemoryDBs();
-    const fsLocal = new InMemoryFs("local");
-    const fsRemote = new InMemoryFs("myna", {
-      maxFileMB: 0,
-      maxFileBytes: undefined,
-    });
-    const fsEncrypt = new FakeFsEncrypt(fsRemote, "", "openssl-base64");
+  it("does not skip files when server returns maxFileMB: 0 or omits maxFileMB (unlimited)", async () => {
+    for (const limits of [
+      { maxFileMB: 0, maxFileBytes: undefined },
+      { maxFileMB: undefined, maxFileBytes: undefined },
+    ]) {
+      const fsLocal = new InMemoryFs("local");
+      const fsRemote = new InMemoryFs("myna", limits);
+      const fsEncrypt = new FakeFsEncrypt(fsRemote, "", "openssl-base64");
 
-    fsLocal.seedFile("big.bin", 2 * 1024 * 1024);
+      fsLocal.seedFile("big.bin", 2 * 1024 * 1024);
 
-    const res = await syncer(
-      fsLocal,
-      fsRemote,
-      fsEncrypt,
-      undefined,
-      db,
-      "manual",
-      "default",
-      "vault-1",
-      ".obsidian",
-      makeSettings(),
-      "0.1.0",
-      async () => {},
-      () => "",
-      () => {},
-      async () => {}
-    );
+      const res = await runSync(fsLocal, fsRemote, fsEncrypt);
 
-    assert.equal(fsRemote.hasKey("big.bin"), true);
-    assert.deepEqual(res.skippedTooLargeFiles, []);
-    assert.equal(res.serverMaxFileMB, 0);
+      assert.equal(fsRemote.hasKey("big.bin"), true);
+      assert.deepEqual(res.skippedTooLargeFiles, []);
+      assert.equal(res.serverMaxFileMB, limits.maxFileMB);
+    }
   });
 });
