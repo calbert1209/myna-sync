@@ -677,14 +677,19 @@ describe("FakeFsRemote tests", () => {
     );
   });
 
-  it("retries thrown transient network errors up to 3 times and succeeds on recovery", async () => {
+  const createTestRemote = (randomVal = 0.5) => {
     const sleeps: number[] = [];
     const fs = new FakeFsRemote(createRemoteConfig(), {
       sleep: async (ms: number) => {
         sleeps.push(ms);
       },
-      random: () => 0.5,
+      random: () => randomVal,
     });
+    return { fs, sleeps };
+  };
+
+  it("retries thrown transient network errors up to 3 times and succeeds on recovery", async () => {
+    const { fs, sleeps } = createTestRemote();
 
     let attempt = 0;
     activeHandler = async () => {
@@ -705,13 +710,7 @@ describe("FakeFsRemote tests", () => {
   });
 
   it("stops retrying after max 3 retries (4 total attempts) on persistent network error", async () => {
-    const sleeps: number[] = [];
-    const fs = new FakeFsRemote(createRemoteConfig(), {
-      sleep: async (ms: number) => {
-        sleeps.push(ms);
-      },
-      random: () => 0.5,
-    });
+    const { fs, sleeps } = createTestRemote();
 
     let attempt = 0;
     activeHandler = async () => {
@@ -726,13 +725,7 @@ describe("FakeFsRemote tests", () => {
 
   it("retries retryable HTTP statuses (408, 429, 500, 502, 503, 504) and succeeds", async () => {
     for (const status of [408, 429, 500, 502, 503, 504]) {
-      const sleeps: number[] = [];
-      const fs = new FakeFsRemote(createRemoteConfig(), {
-        sleep: async (ms: number) => {
-          sleeps.push(ms);
-        },
-        random: () => 0.5,
-      });
+      const { fs, sleeps } = createTestRemote();
 
       let attempt = 0;
       activeHandler = async () => {
@@ -752,13 +745,7 @@ describe("FakeFsRemote tests", () => {
 
   it("never retries non-retryable HTTP statuses (400, 401, 403, 404, 413, 422)", async () => {
     for (const status of [400, 401, 403, 404, 413, 422]) {
-      const sleeps: number[] = [];
-      const fs = new FakeFsRemote(createRemoteConfig(), {
-        sleep: async (ms: number) => {
-          sleeps.push(ms);
-        },
-        random: () => 0.5,
-      });
+      const { fs, sleeps } = createTestRemote();
 
       let attempt = 0;
       activeHandler = async () => {
@@ -781,13 +768,7 @@ describe("FakeFsRemote tests", () => {
 
   it("uses jittered exponential backoff across retries", async () => {
     const runWithRandom = async (randomVal: number): Promise<number[]> => {
-      const sleeps: number[] = [];
-      const fs = new FakeFsRemote(createRemoteConfig(), {
-        sleep: async (ms: number) => {
-          sleeps.push(ms);
-        },
-        random: () => randomVal,
-      });
+      const { fs, sleeps } = createTestRemote(randomVal);
       activeHandler = async () => ({ status: 503, text: "unavailable" });
       await assert.rejects(() => fs.listVaults(), /HTTP 503/);
       return sleeps;
@@ -798,13 +779,7 @@ describe("FakeFsRemote tests", () => {
   });
 
   it("respects Retry-After seconds header on 429 and clamps to safe ceiling", async () => {
-    const sleeps: number[] = [];
-    const fs = new FakeFsRemote(createRemoteConfig(), {
-      sleep: async (ms: number) => {
-        sleeps.push(ms);
-      },
-      random: () => 1,
-    });
+    const { fs, sleeps } = createTestRemote(1);
 
     let attempt = 0;
     activeHandler = async () => {
