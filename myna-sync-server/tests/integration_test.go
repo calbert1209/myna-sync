@@ -693,3 +693,171 @@ func TestV1ChunkedUploadAndMaxFileMB(t *testing.T) {
 		t.Fatalf("PUT exceeding MaxFileMB status = %d, want 413", overResp.StatusCode)
 	}
 }
+
+func TestV1DeleteVaultLifecycleAndValidation(t *testing.T) {
+	env := setupV1TestServer(t)
+	tok := env.mintToken(t, "alice", "alice-del-1", 0, 0)
+
+	// Unauthenticated request -> 401
+	unauthResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/work", "", nil, nil)
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated DELETE /v1/vaults/work status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Invalid vault ID -> 400
+	badResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/bad.vault", tok, nil, nil)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("DELETE invalid vaultId status = %d, want 400", badResp.StatusCode)
+	}
+
+	// Idempotent on non-existent vault -> 204
+	missingResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/nonexistent", tok, nil, nil)
+	missingResp.Body.Close()
+	if missingResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE non-existent vault status = %d, want 204", missingResp.StatusCode)
+	}
+
+	// Create vault and populate objects
+	createTestVault(t, env.server.URL, tok, "work")
+	for _, key := range []string{"note.md", "dir/sub.md"} {
+		putResp := doV1Request(t, http.MethodPut, env.server.URL+"/v1/vaults/work/objects/content?key="+url.QueryEscape(key), tok, strings.NewReader("hello "+key), nil)
+		putResp.Body.Close()
+		if putResp.StatusCode != http.StatusOK && putResp.StatusCode != http.StatusCreated {
+			t.Fatalf("PUT %s status = %d", key, putResp.StatusCode)
+		}
+	}
+
+	// Delete vault -> 204
+	delResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/work", tok, nil, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/vaults/work status = %d, want 204", delResp.StatusCode)
+	}
+
+	// GET /v1/vaults no longer lists deleted vault
+	listVaultsResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults", tok, nil, nil)
+	defer listVaultsResp.Body.Close()
+	var vaultsRes api.ListVaultsResponse
+	if err := json.NewDecoder(listVaultsResp.Body).Decode(&vaultsRes); err != nil {
+		t.Fatalf("decode /v1/vaults failed: %v", err)
+	}
+	if len(vaultsRes.Vaults) != 0 {
+		t.Fatalf("expected 0 vaults after deletion, got %+v", vaultsRes.Vaults)
+	}
+
+	// GET /v1/vaults/work/objects returns 0 objects
+	objResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/work/objects", tok, nil, nil)
+	defer objResp.Body.Close()
+	var objs api.ListObjectsResponse
+	if err := json.NewDecoder(objResp.Body).Decode(&objs); err != nil {
+		t.Fatalf("decode /objects failed: %v", err)
+	}
+	if len(objs.Objects) != 0 {
+		t.Fatalf("expected 0 objects after vault deletion, got %+v", objs.Objects)
+	}
+
+	// Second delete is idempotent -> 204
+	delAgainResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/work", tok, nil, nil)
+	delAgainResp.Body.Close()
+	if delAgainResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("second DELETE /v1/vaults/work status = %d, want 204", delAgainResp.StatusCode)
+	}
+}
+
+func TestV1DeleteVaultSiblingAndTenantIsolation(t *testing.T) {
+	env := setupV1TestServer(t)
+	aliceTok := env.mintToken(t, "alice", "alice-iso", 0, 0)
+	bobTok := env.mintToken(t, "bob", "bob-iso", 0, 0)
+
+	for _, vault := range []string{"work", "work-2", "work_archive"} {
+		createTestVault(t, env.server.URL, aliceTok, vault)
+		putResp := doV1Request(t, http.MethodPut, env.server.URL+"/v1/vaults/"+vault+"/objects/content?key=file.md", aliceTok, strings.NewReader("alice-"+vault), nil)
+		putResp.Body.Close()
+		if putResp.StatusCode != http.StatusOK && putResp.StatusCode != http.StatusCreated {
+			t.Fatalf("alice PUT %s status = %d", vault, putResp.StatusCode)
+		}
+	}
+
+	createTestVault(t, env.server.URL, bobTok, "work")
+	bobPut := doV1Request(t, http.MethodPut, env.server.URL+"/v1/vaults/work/objects/content?key=file.md", bobTok, strings.NewReader("bob-work"), nil)
+	bobPut.Body.Close()
+	if bobPut.StatusCode != http.StatusOK && bobPut.StatusCode != http.StatusCreated {
+		t.Fatalf("bob PUT work status = %d", bobPut.StatusCode)
+	}
+
+	// Alice deletes only "work"
+	delResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/work", aliceTok, nil, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/vaults/work status = %d, want 204", delResp.StatusCode)
+	}
+
+	// Alice's sibling vaults remain intact
+	aliceVaultsResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults", aliceTok, nil, nil)
+	defer aliceVaultsResp.Body.Close()
+	var aliceVaults api.ListVaultsResponse
+	if err := json.NewDecoder(aliceVaultsResp.Body).Decode(&aliceVaults); err != nil {
+		t.Fatalf("decode alice vaults failed: %v", err)
+	}
+	if len(aliceVaults.Vaults) != 2 || aliceVaults.Vaults[0].ID != "work-2" || aliceVaults.Vaults[1].ID != "work_archive" {
+		t.Fatalf("expected alice vaults [work-2, work_archive], got %+v", aliceVaults.Vaults)
+	}
+	for _, sibling := range []string{"work-2", "work_archive"} {
+		getResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/"+sibling+"/objects/content?key=file.md", aliceTok, nil, nil)
+		body, _ := io.ReadAll(getResp.Body)
+		getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK || string(body) != "alice-"+sibling {
+			t.Fatalf("sibling %s corrupted: status=%d body=%q", sibling, getResp.StatusCode, body)
+		}
+	}
+
+	// Bob's "work" vault remains intact
+	bobGet := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults/work/objects/content?key=file.md", bobTok, nil, nil)
+	bobBody, _ := io.ReadAll(bobGet.Body)
+	bobGet.Body.Close()
+	if bobGet.StatusCode != http.StatusOK || string(bobBody) != "bob-work" {
+		t.Fatalf("bob work vault corrupted: status=%d body=%q", bobGet.StatusCode, bobBody)
+	}
+}
+
+func TestV1DeleteVaultPaginationBeyondLimit(t *testing.T) {
+	env := setupV1TestServer(t)
+	tok := env.mintToken(t, "alice", "alice-bulk", 0, 0)
+
+	createTestVault(t, env.server.URL, tok, "bulk")
+	prefix := api.TenantVaultPrefix("alice", "bulk")
+	ctx := context.Background()
+	const totalObjects = 1050
+	for i := 0; i < totalObjects; i++ {
+		key := fmt.Sprintf("%snotes/item-%04d.md", prefix, i)
+		if _, err := env.store.Put(ctx, key, strings.NewReader("x"), 1, "text/markdown", nil); err != nil {
+			t.Fatalf("seed object %d failed: %v", i, err)
+		}
+	}
+
+	delResp := doV1Request(t, http.MethodDelete, env.server.URL+"/v1/vaults/bulk", tok, nil, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /v1/vaults/bulk status = %d, want 204", delResp.StatusCode)
+	}
+
+	listRes, err := env.store.List(ctx, storage.ListOptions{Prefix: prefix, Limit: 100})
+	if err != nil {
+		t.Fatalf("store.List failed: %v", err)
+	}
+	if len(listRes.Blobs) != 0 {
+		t.Fatalf("expected 0 remaining blobs under %q, got %d", prefix, len(listRes.Blobs))
+	}
+
+	vaultsResp := doV1Request(t, http.MethodGet, env.server.URL+"/v1/vaults", tok, nil, nil)
+	defer vaultsResp.Body.Close()
+	var vaults api.ListVaultsResponse
+	if err := json.NewDecoder(vaultsResp.Body).Decode(&vaults); err != nil {
+		t.Fatalf("decode /v1/vaults failed: %v", err)
+	}
+	if len(vaults.Vaults) != 0 {
+		t.Fatalf("expected 0 vaults after bulk delete, got %+v", vaults.Vaults)
+	}
+}

@@ -58,6 +58,7 @@ func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, upload
 	mux.HandleFunc("GET /v1/me", rt.handleMe)
 	mux.HandleFunc("GET /v1/vaults", rt.handleListVaults)
 	mux.HandleFunc("POST /v1/vaults", rt.handleCreateVault)
+	mux.HandleFunc("DELETE /v1/vaults/{vaultId}", rt.handleDeleteVault)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/objects", rt.handleListObjects)
 	mux.HandleFunc("HEAD /v1/vaults/{vaultId}/objects", rt.handleHeadObject)
 	mux.HandleFunc("DELETE /v1/vaults/{vaultId}/objects", rt.handleDeleteObject)
@@ -221,6 +222,44 @@ func (rt *router) handleCreateVault(w http.ResponseWriter, r *http.Request) {
 		ID:        req.ID,
 		CreatedAt: createdAt.Format(time.RFC3339),
 	})
+}
+
+func (rt *router) handleDeleteVault(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid vault id")
+		return
+	}
+
+	vaultPrefix := TenantVaultPrefix(p.UserID, vaultID)
+	cursor := ""
+	for {
+		res, err := rt.store.List(r.Context(), storage.ListOptions{
+			Prefix: vaultPrefix,
+			Cursor: cursor,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to list vault objects")
+			return
+		}
+		for _, blob := range res.Blobs {
+			if !strings.HasPrefix(blob.Key, vaultPrefix) {
+				continue
+			}
+			if err := rt.store.Delete(r.Context(), blob.Key); err != nil {
+				WriteError(w, http.StatusInternalServerError, "internal_error", "failed to delete vault object")
+				return
+			}
+		}
+		if !res.Truncated || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (rt *router) handleListObjects(w http.ResponseWriter, r *http.Request) {

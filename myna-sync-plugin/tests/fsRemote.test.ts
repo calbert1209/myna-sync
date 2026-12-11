@@ -205,6 +205,44 @@ describe("FakeFsRemote tests", () => {
     assert.equal(recordedRequests[1].method, "POST");
   });
 
+  it("deleteVault sends DELETE /v1/vaults/{vaultId} and handles 204 and errors", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig({ vaultId: "default" }));
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      if (
+        req.url === "https://sync.example.com/v1/vaults/work%20vault" &&
+        req.method === "DELETE"
+      ) {
+        return {
+          status: 204,
+          headers: {},
+          text: "",
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      if (
+        req.url === "https://sync.example.com/v1/vaults/bad.vault" &&
+        req.method === "DELETE"
+      ) {
+        return jsonResponse(400, {
+          code: "invalid_vault_id",
+          message: "invalid vault id",
+        });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    await fs.deleteVault("work vault");
+    assert.equal(recordedRequests.length, 1);
+    assert.equal(recordedRequests[0].method, "DELETE");
+    assert.equal(
+      recordedRequests[0].headers.Authorization,
+      "Bearer secret-bearer-token"
+    );
+
+    await assert.rejects(() => fs.deleteVault("bad.vault"), /400/);
+  });
+
   it("walks paginated objects and synthesizes folder entities", async () => {
     const fs = new FakeFsRemote(createRemoteConfig({ vaultId: "notes" }));
 

@@ -345,6 +345,14 @@ export class FakeFsRemote extends FakeFs {
     };
   }
 
+  async deleteVault(vaultId: string): Promise<void> {
+    const encodedVault = encodeURIComponent(vaultId);
+    await this.doRequest(`/v1/vaults/${encodedVault}`, {
+      method: "DELETE",
+      allowedStatuses: [204],
+    });
+  }
+
   async ensureVault(): Promise<string> {
     const vaults = await this.listVaults();
     if (!this.configuredVaultId) {
