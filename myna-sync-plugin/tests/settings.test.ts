@@ -1180,5 +1180,21 @@ describe("settings UI and vault management", () => {
         typeof settingsModule.ChangePasswordModal
       >
     ).checkPromise;
+
+    const modalSecretComp = settingRecords.find(
+      (r) => r.name === "New Encryption Password"
+    )?.secrets[0];
+    assert.ok(
+      modalSecretComp,
+      "ChangePasswordModal opened from SyncCryptoErrorModal should include a SecretComponent"
+    );
+    await modalSecretComp.triggerChange("e2ee-pass");
+    const switchBtn = settingRecords
+      .flatMap((r) => r.buttons)
+      .filter((b) => b.text.startsWith("Switch Password Only"))
+      .at(-1);
+    assert.ok(switchBtn);
+    await switchBtn.triggerClick();
+    assert.equal(plugin.settings.passwordSecretId, "e2ee-pass");
   });
 });

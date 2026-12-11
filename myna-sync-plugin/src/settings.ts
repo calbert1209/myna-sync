@@ -199,6 +199,7 @@ export class CreateVaultModal extends Modal {
 export interface ChangePasswordModalOptions {
   previousSecretId: string;
   newSecretId: string;
+  allowSecretSelection?: boolean;
   onCancel?: () => void;
   onCompleted?: (result: {
     action: "wipe" | "switch_only";
@@ -217,6 +218,7 @@ export class ChangePasswordModal extends Modal {
   readonly options: ChangePasswordModalOptions;
   checkPromise: Promise<void> = Promise.resolve();
   private committed = false;
+  private selectedSecretId: string;
 
   constructor(
     app: App,
@@ -226,6 +228,7 @@ export class ChangePasswordModal extends Modal {
     super(app);
     this.plugin = plugin;
     this.options = options;
+    this.selectedSecretId = options.newSecretId;
   }
 
   onOpen(): void {
@@ -236,6 +239,18 @@ export class ChangePasswordModal extends Modal {
     contentEl.createEl("p", {
       text: "Changing, enabling, or clearing the encryption password changes how files and filenames are encrypted. Existing remote files encrypted with a different password (or stored unencrypted) cannot be mixed with the new setting.",
     });
+
+    if (this.options.allowSecretSelection) {
+      new Setting(contentEl)
+        .setName("New Encryption Password")
+        .addComponent((el) =>
+          new SecretComponent(this.app, el)
+            .setValue(this.selectedSecretId)
+            .onChange((value) => {
+              this.selectedSecretId = value?.trim() ?? "";
+            })
+        );
+    }
 
     const statusEl = contentEl.createEl("p", {
       text: "Checking remote vault status...",
@@ -284,11 +299,21 @@ export class ChangePasswordModal extends Modal {
   }
 
   private async applyNewPasswordSetting(): Promise<void> {
-    const { newSecretId } = this.options;
+    const newSecretId = this.selectedSecretId;
     this.plugin.settings.passwordSecretId = newSecretId;
     this.plugin.settings.encryptionMethod =
       newSecretId !== "" ? "openssl-base64" : "unknown";
     await this.plugin.saveSettings();
+  }
+
+  private async commitSwitchOnly(): Promise<void> {
+    await this.applyNewPasswordSetting();
+    this.committed = true;
+    this.close();
+    await this.options.onCompleted?.({
+      action: "switch_only",
+      newSecretId: this.selectedSecretId,
+    });
   }
 
   private async loadRemoteStateAndRender(
@@ -319,7 +344,7 @@ export class ChangePasswordModal extends Modal {
               this.close();
               await this.options.onCompleted?.({
                 action: "wipe",
-                newSecretId: this.options.newSecretId,
+                newSecretId: this.selectedSecretId,
               });
               await this.plugin.syncRun("manual");
             } catch (err) {
@@ -330,13 +355,7 @@ export class ChangePasswordModal extends Modal {
         .addButton((button) => {
           button.setButtonText("Switch Password Only (Remote Already Matches)");
           button.onClick(async () => {
-            await this.applyNewPasswordSetting();
-            this.committed = true;
-            this.close();
-            await this.options.onCompleted?.({
-              action: "switch_only",
-              newSecretId: this.options.newSecretId,
-            });
+            await this.commitSwitchOnly();
           });
         });
       return;
@@ -350,13 +369,7 @@ export class ChangePasswordModal extends Modal {
         button.setButtonText("Switch Password Only (Remote Already Matches)");
         button.setCta();
         button.onClick(async () => {
-          await this.applyNewPasswordSetting();
-          this.committed = true;
-          this.close();
-          await this.options.onCompleted?.({
-            action: "switch_only",
-            newSecretId: this.options.newSecretId,
-          });
+          await this.commitSwitchOnly();
         });
       });
       return;
@@ -372,13 +385,7 @@ export class ChangePasswordModal extends Modal {
       button.setButtonText("Switch Password Only");
       button.setCta();
       button.onClick(async () => {
-        await this.applyNewPasswordSetting();
-        this.committed = true;
-        this.close();
-        await this.options.onCompleted?.({
-          action: "switch_only",
-          newSecretId: this.options.newSecretId,
-        });
+        await this.commitSwitchOnly();
       });
     });
   }
@@ -426,6 +433,7 @@ export class SyncCryptoErrorModal extends Modal {
           new ChangePasswordModal(this.app, this.plugin, {
             previousSecretId: currentSecretId,
             newSecretId: currentSecretId,
+            allowSecretSelection: true,
           }).open();
         });
       })
