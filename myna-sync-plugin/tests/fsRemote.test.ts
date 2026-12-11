@@ -436,7 +436,9 @@ describe("FakeFsRemote tests", () => {
   });
 
   it("aborts chunked upload via DELETE when a part upload fails", async () => {
-    const fs = new FakeFsRemote(createRemoteConfig());
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
     const payload = makeFilledBuffer(6 * 1024 * 1024); // 2 parts
     let abortCalled = false;
 
@@ -673,5 +675,297 @@ describe("FakeFsRemote tests", () => {
       (capturedErr as Error).message,
       /Authentication rejected \(403\)/
     );
+  });
+
+  it("retries thrown transient network errors up to 3 times and succeeds on recovery", async () => {
+    const sleeps: number[] = [];
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+      },
+      random: () => 0.5,
+    });
+
+    let attempt = 0;
+    activeHandler = async () => {
+      attempt++;
+      if (attempt === 1) {
+        throw new Error("net::ERR_NETWORK_IO_SUSPENDED");
+      }
+      if (attempt === 2) {
+        throw new Error("net::ERR_CONNECTION_CLOSED");
+      }
+      return jsonResponse(200, { vaults: [{ id: "default", createdAt: "t" }] });
+    };
+
+    const vaults = await fs.listVaults();
+    assert.equal(vaults.length, 1);
+    assert.equal(attempt, 3);
+    assert.equal(sleeps.length, 2);
+  });
+
+  it("stops retrying after max 3 retries (4 total attempts) on persistent network error", async () => {
+    const sleeps: number[] = [];
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+      },
+      random: () => 0.5,
+    });
+
+    let attempt = 0;
+    activeHandler = async () => {
+      attempt++;
+      throw new Error("net::ERR_TIMED_OUT");
+    };
+
+    await assert.rejects(() => fs.listVaults(), /ERR_TIMED_OUT/);
+    assert.equal(attempt, 4);
+    assert.equal(sleeps.length, 3);
+  });
+
+  it("retries retryable HTTP statuses (408, 429, 500, 502, 503, 504) and succeeds", async () => {
+    for (const status of [408, 429, 500, 502, 503, 504]) {
+      const sleeps: number[] = [];
+      const fs = new FakeFsRemote(createRemoteConfig(), {
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+        },
+        random: () => 0.5,
+      });
+
+      let attempt = 0;
+      activeHandler = async () => {
+        attempt++;
+        if (attempt === 1) {
+          return { status, text: `error ${status}` };
+        }
+        return jsonResponse(200, { vaults: [] });
+      };
+
+      const vaults = await fs.listVaults();
+      assert.deepEqual(vaults, []);
+      assert.equal(attempt, 2, `expected 2 attempts for status ${status}`);
+      assert.equal(sleeps.length, 1, `expected 1 sleep for status ${status}`);
+    }
+  });
+
+  it("never retries non-retryable HTTP statuses (400, 401, 403, 404, 413, 422)", async () => {
+    for (const status of [400, 401, 403, 404, 413, 422]) {
+      const sleeps: number[] = [];
+      const fs = new FakeFsRemote(createRemoteConfig(), {
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+        },
+        random: () => 0.5,
+      });
+
+      let attempt = 0;
+      activeHandler = async () => {
+        attempt++;
+        return jsonResponse(status, {
+          code: "err",
+          message: `status ${status}`,
+        });
+      };
+
+      await assert.rejects(() => fs.listVaults());
+      assert.equal(
+        attempt,
+        1,
+        `expected 1 attempt (0 retries) for status ${status}`
+      );
+      assert.equal(sleeps.length, 0, `expected 0 sleeps for status ${status}`);
+    }
+  });
+
+  it("uses jittered exponential backoff across retries", async () => {
+    const runWithRandom = async (randomVal: number): Promise<number[]> => {
+      const sleeps: number[] = [];
+      const fs = new FakeFsRemote(createRemoteConfig(), {
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+        },
+        random: () => randomVal,
+      });
+      activeHandler = async () => ({ status: 503, text: "unavailable" });
+      await assert.rejects(() => fs.listVaults(), /HTTP 503/);
+      return sleeps;
+    };
+
+    assert.deepEqual(await runWithRandom(0), [250, 500, 1000]);
+    assert.deepEqual(await runWithRandom(1), [500, 1000, 2000]);
+  });
+
+  it("respects Retry-After seconds header on 429 and clamps to safe ceiling", async () => {
+    const sleeps: number[] = [];
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+      },
+      random: () => 1,
+    });
+
+    let attempt = 0;
+    activeHandler = async () => {
+      attempt++;
+      if (attempt === 1) {
+        return { status: 429, headers: { "retry-after": "2" } };
+      }
+      if (attempt === 2) {
+        return { status: 429, headers: { "Retry-After": "999" } };
+      }
+      if (attempt === 3) {
+        return { status: 429, headers: { "Retry-After": "not-a-number" } };
+      }
+      return jsonResponse(200, { vaults: [] });
+    };
+
+    await fs.listVaults();
+    assert.deepEqual(sleeps, [2000, 30000, 2000]);
+  });
+
+  it("preserves exact ArrayBuffer body bytes across PUT retries even if transport detaches the buffer", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
+    const payload = makeFilledBuffer(1024, 17);
+    const expectedBytes = new Uint8Array(payload.slice(0));
+    const seenAttempts: Uint8Array[] = [];
+
+    let attempt = 0;
+    activeHandler = async (req) => {
+      attempt++;
+      const buf = req.body as ArrayBuffer;
+      seenAttempts.push(new Uint8Array(buf.slice(0)));
+      // Simulate a transport that transfers/detaches the ArrayBuffer it receives.
+      structuredClone(buf, { transfer: [buf] });
+      if (attempt < 3) {
+        return { status: 502, text: "bad gateway" };
+      }
+      return jsonResponse(200, {
+        key: "retry-put.bin",
+        size: expectedBytes.byteLength,
+        etag: '"ok"',
+      });
+    };
+
+    const entity = await fs.writeFile("retry-put.bin", payload, 1000, 1000);
+    assert.equal(attempt, 3);
+    assert.equal(entity.size, 1024);
+    assert.equal(seenAttempts.length, 3);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(seenAttempts[i].byteLength, 1024);
+      assert.deepEqual(seenAttempts[i], expectedBytes);
+    }
+  });
+
+  it("retries failed chunked upload part individually without re-creating upload or duplicating parts", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
+    const payload = makeFilledBuffer(6 * 1024 * 1024, 5); // 2 parts
+    let initCount = 0;
+    let part1Count = 0;
+    let part2Count = 0;
+    let completeParts: Array<{ partNumber: number; etag: string }> = [];
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/vaults/default/uploads"
+      ) {
+        initCount++;
+        return jsonResponse(201, { uploadId: "u-retry" });
+      }
+      if (
+        req.method === "PUT" &&
+        url.pathname === "/v1/vaults/default/uploads/u-retry/parts/1"
+      ) {
+        part1Count++;
+        return jsonResponse(200, { partNumber: 1, etag: '"e1"' });
+      }
+      if (
+        req.method === "PUT" &&
+        url.pathname === "/v1/vaults/default/uploads/u-retry/parts/2"
+      ) {
+        part2Count++;
+        if (part2Count === 1) {
+          throw new Error("net::ERR_INCOMPLETE_CHUNKED_ENCODING");
+        }
+        return jsonResponse(200, { partNumber: 2, etag: '"e2"' });
+      }
+      if (
+        req.method === "POST" &&
+        url.pathname === "/v1/vaults/default/uploads/u-retry/complete"
+      ) {
+        const body = JSON.parse(req.body as string) as {
+          parts: Array<{ partNumber: number; etag: string }>;
+        };
+        completeParts = body.parts;
+        return jsonResponse(200, {
+          key: "chunked-retry.bin",
+          size: payload.byteLength,
+          etag: '"final"',
+        });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const entity = await fs.writeFile("chunked-retry.bin", payload, 1000, 1000);
+    assert.equal(entity.size, payload.byteLength);
+    assert.equal(initCount, 1);
+    assert.equal(part1Count, 1);
+    assert.equal(part2Count, 2);
+    assert.deepEqual(completeParts, [
+      { partNumber: 1, etag: '"e1"' },
+      { partNumber: 2, etag: '"e2"' },
+    ]);
+  });
+
+  it("retries individual Range download chunk without restarting the whole file", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
+    const totalSize = 17 * 1024 * 1024;
+    const expected = makeFilledBuffer(totalSize, 9);
+    const rangeCounts = new Map<string, number>();
+    let headCount = 0;
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      if (req.method === "HEAD") {
+        headCount++;
+        return {
+          status: 200,
+          headers: { "Content-Length": String(totalSize) },
+        };
+      }
+      if (req.method === "GET") {
+        const range = req.headers?.Range ?? "";
+        const count = (rangeCounts.get(range) ?? 0) + 1;
+        rangeCounts.set(range, count);
+        if (range === "bytes=8388608-16777215" && count === 1) {
+          throw new Error("Failed to fetch");
+        }
+        const match = /^bytes=(\d+)-(\d+)$/.exec(range);
+        assert.ok(match, `unexpected Range header: ${range}`);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        return {
+          status: 206,
+          arrayBuffer: expected.slice(start, end + 1),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const actual = await fs.readFile("large-retry.bin");
+    assert.equal(headCount, 1);
+    assert.equal(rangeCounts.get("bytes=0-8388607"), 1);
+    assert.equal(rangeCounts.get("bytes=8388608-16777215"), 2);
+    assert.equal(rangeCounts.get("bytes=16777216-17825791"), 1);
+    assert.equal(actual.byteLength, totalSize);
+    assert.deepEqual(new Uint8Array(actual), new Uint8Array(expected));
   });
 });

@@ -20,6 +20,57 @@ const UPLOAD_CONCURRENCY = 4;
 const LARGE_DOWNLOAD_THRESHOLD = 16 * 1024 * 1024;
 const DOWNLOAD_CHUNK_SIZE = 8 * 1024 * 1024;
 
+const MAX_RETRIES = 3;
+const RETRY_BASE_DELAY_MS = 500;
+const RETRY_MAX_DELAY_MS = 8000;
+const RETRY_AFTER_MAX_MS = 30_000;
+
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+export interface FakeFsRemoteOptions {
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+}
+
+const TRANSIENT_ERROR_PATTERNS = [
+  "ERR_NETWORK_IO_SUSPENDED",
+  "ERR_CONNECTION_CLOSED",
+  "ERR_INCOMPLETE_CHUNKED_ENCODING",
+  "ERR_TIMED_OUT",
+  "ERR_CONNECTION_RESET",
+  "ERR_NETWORK_CHANGED",
+  "Failed to fetch",
+  "ECONNRESET",
+  "ETIMEDOUT",
+];
+
+function isRetryableNetworkError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return TRANSIENT_ERROR_PATTERNS.some((pattern) => msg.includes(pattern));
+}
+
+function parseRetryAfterMs(
+  headers: Record<string, string> | undefined
+): number | undefined {
+  const raw = getHeader(headers, "Retry-After");
+  if (!raw) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) {
+    return undefined;
+  }
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return undefined;
+  }
+  return Math.min(RETRY_AFTER_MAX_MS, Math.round(seconds * 1000));
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export interface VaultInfo {
   id: string;
   createdAt: string;
@@ -177,14 +228,18 @@ export class FakeFsRemote extends FakeFs {
   private readonly configuredVaultId: string;
   private activeVaultId: string;
   private cachedUserId?: string;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly randomFn: () => number;
 
-  constructor(config: RemoteConfig) {
+  constructor(config: RemoteConfig, options: FakeFsRemoteOptions = {}) {
     super();
     this.config = config;
     this.endpointUrl = (config.endpointUrl ?? "").trim().replace(/\/+$/, "");
     this.configuredVaultId = (config.vaultId ?? "").trim();
     this.activeVaultId = this.configuredVaultId || "default";
     this.synthFoldersCache = {};
+    this.sleepFn = options.sleep ?? defaultSleep;
+    this.randomFn = options.random ?? Math.random;
   }
 
   get vaultId(): string {
@@ -211,25 +266,53 @@ export class FakeFsRemote extends FakeFs {
       ...options.headers,
     };
 
-    const param: RequestUrlParam = {
-      url,
-      method: options.method ?? "GET",
-      headers,
-      body: options.body,
-      contentType: options.contentType,
-      throw: false,
-    };
+    for (let attempt = 0; ; attempt++) {
+      const param: RequestUrlParam = {
+        url,
+        method: options.method ?? "GET",
+        headers,
+        body:
+          options.body instanceof ArrayBuffer
+            ? options.body.slice(0)
+            : options.body,
+        contentType: options.contentType,
+        throw: false,
+      };
+      try {
+        const rsp = await requestUrl(param);
+        const allowed = options.allowedStatuses;
+        const isOk =
+          (rsp.status >= 200 && rsp.status < 300) ||
+          Boolean(allowed?.includes(rsp.status));
 
-    const rsp = await requestUrl(param);
-    const allowed = options.allowedStatuses;
-    const isOk =
-      (rsp.status >= 200 && rsp.status < 300) ||
-      Boolean(allowed?.includes(rsp.status));
-
-    if (!isOk) {
-      throw buildHttpError(rsp, path);
+        if (!isOk) {
+          if (
+            attempt < MAX_RETRIES &&
+            RETRYABLE_HTTP_STATUSES.has(rsp.status)
+          ) {
+            const retryAfterMs =
+              rsp.status === 429 ? parseRetryAfterMs(rsp.headers) : undefined;
+            await this.sleepFn(retryAfterMs ?? this.computeBackoffMs(attempt));
+            continue;
+          }
+          throw buildHttpError(rsp, path);
+        }
+        return rsp;
+      } catch (err) {
+        if (attempt >= MAX_RETRIES || !isRetryableNetworkError(err)) {
+          throw err;
+        }
+        await this.sleepFn(this.computeBackoffMs(attempt));
+      }
     }
-    return rsp;
+  }
+
+  private computeBackoffMs(attempt: number): number {
+    const expDelay = Math.min(
+      RETRY_MAX_DELAY_MS,
+      RETRY_BASE_DELAY_MS * 2 ** attempt
+    );
+    return Math.round(expDelay * (0.5 + this.randomFn() * 0.5));
   }
 
   private async fetchMe(): Promise<MeResponse> {
