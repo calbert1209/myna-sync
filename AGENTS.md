@@ -24,6 +24,10 @@ Welcome to **Myna-Sync**! This document provides operational context, codebase a
 * **Local / Draft Scratchpads**: Place in `.agent/scratch/` or `.scratch/` (these are `.gitignore`d).
 * **Team Design / Architectural Specs**: Store under `docs/plans/YYYY-MM-DD-description.md` or `./<feature>_plan.md` if high visibility is required.
 
+### Task & Roadmap Management
+* **GitHub Issues & Projects**: Active tasks and bug reports live in **GitHub Issues** on `calbert1209/myna-sync`, with grouping (`Tier`) and priority ordering (`Rank`) recorded in the **Myna-Sync Roadmap** GitHub Project (`#4`).
+* **Agent Workflow**: Query, update, or create tasks via `gh issue` / `gh project` (or `github-mcp-server`) rather than creating local `.agent/task_todo/` files. Respect native `blocked-by` issue dependencies when scheduling work.
+
 ### Codebase Modifications & Verification
 * **TypeScript Strictness**: Always observe strict type safety. Do not mask errors with `any` unless working with raw legacy SDK responses where types are unavailable.
 * **Preserve Documentation**: Retain all docstrings, license headers, and existing code comments unless explicitly refactoring that section.
