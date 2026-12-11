@@ -129,8 +129,22 @@ export const config: WebdriverIO.Config = {
       throw new Error("Failed to mint e2e-test Bearer token");
     }
 
+    const limitedToken = execFileSync(
+      binaryPath,
+      ["token", "mint", "--user", "e2e-limited", "--max-file-mb", "5"],
+      {
+        env,
+        encoding: "utf-8",
+      }
+    ).trim();
+
+    if (!limitedToken) {
+      throw new Error("Failed to mint e2e-limited Bearer token");
+    }
+
     process.env.MYNA_ENDPOINT = endpoint;
     process.env.MYNA_TOKEN = token;
+    process.env.MYNA_LIMITED_TOKEN = limitedToken;
   },
 
   onComplete: async () => {

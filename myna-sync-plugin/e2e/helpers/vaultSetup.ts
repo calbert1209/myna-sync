@@ -62,6 +62,16 @@ export function getServerEnv(): { endpointUrl: string; token: string } {
   return { endpointUrl, token };
 }
 
+export function getLimitedToken(): string {
+  const token = (process.env.MYNA_LIMITED_TOKEN ?? "").trim();
+  if (!token) {
+    throw new Error(
+      "MYNA_LIMITED_TOKEN must be set (normally populated by wdio.conf.mts onPrepare)"
+    );
+  }
+  return token;
+}
+
 export async function ensureRemoteVault(
   endpointUrl: string,
   token: string,
@@ -567,7 +577,23 @@ export async function triggerSyncAndWait(options?: {
     const app = (window as any).app;
     const plugin = app.plugins.plugins[pluginId];
     const w = window as unknown as E2EWindow;
-    w.__mynaE2ENoticeObserver?.disconnect();
+    if (w.__mynaE2ENoticeObserver) {
+      const pending = w.__mynaE2ENoticeObserver.takeRecords();
+      for (const m of pending) {
+        m.addedNodes.forEach((node) => {
+          if (
+            node instanceof HTMLElement &&
+            node.classList.contains("notice")
+          ) {
+            const text = (node.textContent ?? "").trim();
+            if (text) {
+              w.__mynaE2ENotices?.push(text);
+            }
+          }
+        });
+      }
+      w.__mynaE2ENoticeObserver.disconnect();
+    }
     delete w.__mynaE2ENoticeObserver;
     const notices: string[] = w.__mynaE2ENotices ?? [];
     delete w.__mynaE2ENotices;
