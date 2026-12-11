@@ -481,7 +481,9 @@ export async function openConflictActionDropdownInSettings(): Promise<ConflictDr
   return result;
 }
 
-export async function triggerSyncAndWait(): Promise<SyncRunResult> {
+export async function triggerSyncAndWait(options?: {
+  allowFailure?: boolean;
+}): Promise<SyncRunResult> {
   const before = await browser.execute(async (pluginId: string) => {
     const app = (window as any).app;
     const plugin = app.plugins.plugins[pluginId];
@@ -582,7 +584,7 @@ export async function triggerSyncAndWait(): Promise<SyncRunResult> {
     return { notices, lastSuccessTs, lastFailedTs };
   }, PLUGIN_ID);
 
-  if (after.lastFailedTs !== before.prevFailed) {
+  if (!options?.allowFailure && after.lastFailedTs !== before.prevFailed) {
     throw new Error(
       `Sync failed (lastFailedTs=${after.lastFailedTs}). Notices: ${JSON.stringify(after.notices)}`
     );
@@ -637,5 +639,95 @@ export async function listFileExplorerPaths(): Promise<string[]> {
       .map((el) => el.getAttribute("data-path") ?? "")
       .filter((p) => p !== "")
       .sort();
+  });
+}
+
+export async function seedSecret(
+  vaultDir: string,
+  secretId: string,
+  secretValue: string
+): Promise<void> {
+  const state = vaultStates.get(vaultDir) ?? { secrets: {} };
+  state.secrets[secretId] = secretValue;
+  vaultStates.set(vaultDir, state);
+  await seedSecretsInApp({ [secretId]: secretValue });
+}
+
+export function readPluginDataJson(
+  vaultDir: string
+): Partial<MynaSyncPluginSettings> {
+  const dataPath = path.join(
+    vaultDir,
+    ".obsidian",
+    "plugins",
+    PLUGIN_ID,
+    "data.json"
+  );
+  if (!fs.existsSync(dataPath)) {
+    return {};
+  }
+  return JSON.parse(fs.readFileSync(dataPath, "utf-8"));
+}
+
+export async function listRemoteObjects(
+  endpointUrl: string,
+  token: string,
+  vaultId: string
+): Promise<Array<{ key: string; size: number }>> {
+  const res = await fetch(
+    `${endpointUrl}/v1/vaults/${encodeURIComponent(vaultId)}/objects`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to list remote objects: ${res.status}`);
+  }
+  const data = (await res.json()) as {
+    objects?: Array<{ key: string; size: number }>;
+  };
+  return data.objects ?? [];
+}
+
+export async function openMynaSyncSettingsTab(): Promise<void> {
+  await browser.execute((pluginId: string) => {
+    const app = (window as any).app;
+    app.setting.open();
+    if (typeof app.setting.openTabById === "function") {
+      app.setting.openTabById(pluginId);
+    } else {
+      const tab = app.setting.pluginTabs?.find(
+        (t: any) => t.id === pluginId || t.plugin?.manifest?.id === pluginId
+      );
+      if (tab) {
+        app.setting.openTab(tab);
+      }
+    }
+  }, PLUGIN_ID);
+
+  await browser.waitUntil(
+    async () =>
+      await browser.execute(() => {
+        const app = (window as any).app;
+        const root: ParentNode =
+          app?.setting?.activeTab?.containerEl ?? document;
+        return (
+          root.querySelectorAll(".myna-sync-collapsible-summary").length > 0
+        );
+      }),
+    {
+      timeout: 10_000,
+      timeoutMsg: "Myna Sync settings tab did not render",
+    }
+  );
+}
+
+export async function closeSettingsModal(): Promise<void> {
+  await browser.execute(() => {
+    const app = (window as any).app;
+    app?.setting?.close?.();
   });
 }

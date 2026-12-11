@@ -58,7 +58,9 @@ function matchSingleErrorMessage(
       "password_or_method_not_matched_or_remote_not_encrypted"
     ) ||
     normalized.includes("Data P must be a multiple of 16 long") ||
-    normalized.includes("decryption failed")
+    normalized.includes("decryption failed") ||
+    normalized.includes("cannot decrypt name=") ||
+    normalized.includes("cannot decrypt content")
   ) {
     return {
       title: "Encryption Password Mismatch or Mixed Remote State",

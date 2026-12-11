@@ -8,6 +8,8 @@ describe("translateCryptoError", () => {
     for (const raw of [
       "password_not_matched",
       "password_or_method_not_matched_or_remote_not_encrypted",
+      "cannot decrypt name=U2FsdGVkX1_abc",
+      "cannot decrypt content",
     ]) {
       const res = translateCryptoError(new Error(raw));
       assert.ok(res, `Expected translation for ${raw}`);
