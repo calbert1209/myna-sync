@@ -130,6 +130,7 @@ export class MynaSyncPlugin extends Plugin {
   vaultRandomID!: string;
   debugServerTemp?: string;
   appContainerObserver?: MutationObserver;
+  serverMaxFileMB?: number;
 
   async syncRun(triggerSource: SyncTriggerSourceType = "manual") {
     let profiler: Profiler | undefined = undefined;
@@ -414,6 +415,24 @@ export class MynaSyncPlugin extends Plugin {
       statusBarFunc,
       callbackSyncProcess
     );
+    if (syncRes.serverMaxFileMB !== undefined) {
+      this.serverMaxFileMB = syncRes.serverMaxFileMB;
+    }
+    if (
+      syncRes.skippedTooLargeFiles.length > 0 &&
+      syncRes.serverMaxFileMB !== undefined &&
+      syncRes.serverMaxFileMB > 0
+    ) {
+      const preview = syncRes.skippedTooLargeFiles.slice(0, 3).join(", ");
+      const extra =
+        syncRes.skippedTooLargeFiles.length > 3
+          ? ` (+${syncRes.skippedTooLargeFiles.length - 3} more)`
+          : "";
+      new Notice(
+        `Skipped ${syncRes.skippedTooLargeFiles.length} file(s) exceeding server limit (${syncRes.serverMaxFileMB} MB): ${preview}${extra}`,
+        10 * 1000
+      );
+    }
     if (syncRes.conflictCopyCount > 0) {
       new Notice(
         t("syncrun_conflict_copies_created", {

@@ -14,6 +14,7 @@ import type {
 import { copyFile, copyFileOrFolder, copyFolder } from "./copyLogic";
 import type { FakeFs } from "./fsAll";
 import type { FakeFsEncrypt } from "./fsEncrypt";
+import type { ServerLimits } from "./fsRemote";
 import {
   type InternalDBs,
   clearPrevSyncRecordByVaultAndProfile,
@@ -1676,6 +1677,31 @@ export type SyncStatusType =
   | "cleaning"
   | "finish";
 
+export function computeEffectiveMaxUploadBytes(
+  userSkipSizeLargerThan: number | undefined,
+  serverMaxFileBytes: number | undefined
+): number {
+  const userLimit =
+    userSkipSizeLargerThan !== undefined && userSkipSizeLargerThan > 0
+      ? userSkipSizeLargerThan
+      : undefined;
+  const serverLimit =
+    serverMaxFileBytes !== undefined && serverMaxFileBytes > 0
+      ? serverMaxFileBytes
+      : undefined;
+  if (userLimit !== undefined && serverLimit !== undefined) {
+    return Math.min(userLimit, serverLimit);
+  }
+  return userLimit ?? serverLimit ?? -1;
+}
+
+const UPLOAD_DECISIONS = new Set<string>([
+  "local_is_created_then_push",
+  "local_is_modified_then_push",
+  "conflict_created_then_keep_local",
+  "conflict_modified_then_keep_local",
+]);
+
 /**
  * Every input variable should be mockable, so that testable.
  */
@@ -1710,6 +1736,9 @@ export async function syncer(
   let everythingOk = true;
   let step = 0;
   let conflictCopyCount = 0;
+  let serverMaxFileMB: number | undefined;
+  let serverMaxFileBytes: number | undefined;
+  const skippedTooLargeFiles: string[] = [];
 
   try {
     await notifyFunc?.(triggerSource, step);
@@ -1730,6 +1759,23 @@ export async function syncer(
     const passwordCheckResult = await fsEncrypt.isPasswordOk();
     if (!passwordCheckResult.ok) {
       throw Error(passwordCheckResult.reason);
+    }
+    const remoteWithLimits = fsRemote as unknown as {
+      fetchServerLimits?: () => Promise<ServerLimits>;
+      getServerLimits?: () => ServerLimits;
+    };
+    if (typeof remoteWithLimits.fetchServerLimits === "function") {
+      try {
+        const limits = await remoteWithLimits.fetchServerLimits();
+        serverMaxFileMB = limits.maxFileMB;
+        serverMaxFileBytes = limits.maxFileBytes;
+      } catch {
+        // Ignore if server limits cannot be fetched; fall back to user threshold.
+      }
+    } else if (typeof remoteWithLimits.getServerLimits === "function") {
+      const limits = remoteWithLimits.getServerLimits();
+      serverMaxFileMB = limits.maxFileMB;
+      serverMaxFileBytes = limits.maxFileBytes;
     }
     profiler?.insert(
       `finish step${step} (list partial remote and check password)`
@@ -1779,6 +1825,10 @@ export async function syncer(
     profiler?.insert(`finish step${step} (build partial mixedEntity)`);
 
     const resolvedConflictAction = settings.conflictAction ?? "keep_both";
+    const effectiveMaxUploadBytes = computeEffectiveMaxUploadBytes(
+      settings.skipSizeLargerThan,
+      serverMaxFileBytes
+    );
     mixedEntityMappings = await getSyncPlanInplace(
       mixedEntityMappings,
       settings.skipSizeLargerThan ?? -1,
@@ -1789,6 +1839,28 @@ export async function syncer(
       triggerSource,
       configDir
     );
+    if (effectiveMaxUploadBytes > 0) {
+      for (const [key, entry] of Object.entries(mixedEntityMappings)) {
+        if (key === "/$@meta" || !entry.change) {
+          continue;
+        }
+        if (
+          entry.decision !== undefined &&
+          UPLOAD_DECISIONS.has(entry.decision)
+        ) {
+          const uploadSize = entry.local?.sizeEnc ?? entry.local?.sizeRaw ?? 0;
+          if (
+            serverMaxFileBytes !== undefined &&
+            serverMaxFileBytes > 0 &&
+            uploadSize > serverMaxFileBytes
+          ) {
+            entry.change = false;
+            entry.decision = "local_is_created_too_large_then_do_nothing";
+            skippedTooLargeFiles.push(key);
+          }
+        }
+      }
+    }
     console.debug(`mixedEntityMappings:`);
     console.debug(mixedEntityMappings); // for debugging
     profiler?.insert("finish building full sync plan");
@@ -1855,5 +1927,5 @@ export async function syncer(
 
   console.info(`ending sync.`);
   markIsSyncingFunc(false);
-  return { conflictCopyCount };
+  return { conflictCopyCount, skippedTooLargeFiles, serverMaxFileMB };
 }

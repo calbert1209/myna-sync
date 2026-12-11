@@ -1197,4 +1197,65 @@ describe("settings UI and vault management", () => {
     await switchBtn.triggerClick();
     assert.equal(plugin.settings.passwordSecretId, "e2ee-pass");
   });
+
+  it("should annotate Skip Large Files with serverMaxFileMB and warn when user threshold exceeds it, while treating 0 as unlimited", async () => {
+    const { app, plugin } = createHarness({
+      skipSizeLargerThan: -1,
+    });
+    (plugin as unknown as { serverMaxFileMB?: number }).serverMaxFileMB = 5;
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const skipSetting = findSetting("Skip Large Files");
+    const descText =
+      typeof skipSetting.desc === "string"
+        ? skipSetting.desc
+        : skipSetting.desc.textContent ?? "";
+    assert.ok(
+      descText.includes("Server limit: 5 MB"),
+      `Expected "Server limit: 5 MB" in desc, got: ${descText}`
+    );
+
+    const dropdown = skipSetting.dropdowns[0];
+    assert.ok(dropdown);
+
+    // Selecting 10 MB (> 5 MB server limit) shows warning
+    await dropdown.triggerChange(`${10 * 1000 * 1000}`);
+    const descAfter10 =
+      typeof skipSetting.desc === "string"
+        ? skipSetting.desc
+        : skipSetting.desc.textContent ?? "";
+    assert.ok(
+      descAfter10.toLowerCase().includes("exceeds") &&
+        descAfter10.includes("5 MB"),
+      `Expected mismatch warning for 10 MB vs 5 MB, got: ${descAfter10}`
+    );
+
+    // Selecting 1 MB (<= 5 MB) clears warning
+    await dropdown.triggerChange(`${1 * 1000 * 1000}`);
+    const descAfter1 =
+      typeof skipSetting.desc === "string"
+        ? skipSetting.desc
+        : skipSetting.desc.textContent ?? "";
+    assert.equal(descAfter1.toLowerCase().includes("exceeds"), false);
+    assert.ok(descAfter1.includes("Server limit: 5 MB"));
+
+    // serverMaxFileMB = 0 means unlimited -> no "0 MB" annotation or warning
+    settingRecords = [];
+    (plugin as unknown as { serverMaxFileMB?: number }).serverMaxFileMB = 0;
+    plugin.settings.skipSizeLargerThan = 10 * 1000 * 1000;
+    tab.display();
+
+    const skipSettingUnlimited = findSetting("Skip Large Files");
+    const unlimitedDesc =
+      typeof skipSettingUnlimited.desc === "string"
+        ? skipSettingUnlimited.desc
+        : skipSettingUnlimited.desc.textContent ?? "";
+    assert.equal(unlimitedDesc.includes("0 MB"), false);
+    assert.equal(unlimitedDesc.toLowerCase().includes("exceeds"), false);
+  });
 });

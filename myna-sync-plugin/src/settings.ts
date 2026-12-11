@@ -39,6 +39,7 @@ export interface MynaSyncPluginLike extends Plugin {
   vaultRandomID: string;
   autoRunIntervalID?: number;
   appContainerObserver?: MutationObserver;
+  serverMaxFileMB?: number;
   saveSettings(): Promise<void>;
   syncRun(triggerSource?: SyncTriggerSourceType): Promise<void>;
   rescheduleAutoSync(intervalMs: number): void;
@@ -631,6 +632,13 @@ export class MynaSyncSettingTab extends PluginSettingTab {
               errors.msg = `${err}`;
             });
             if (res) {
+              if (client instanceof FakeFsRemote) {
+                const limits = client.getServerLimits();
+                if (limits.maxFileMB !== undefined) {
+                  this.plugin.serverMaxFileMB = limits.maxFileMB;
+                  skipLargeFilesSetting.setDesc(formatSkipLargeFilesDesc());
+                }
+              }
               new Notice(t("settings_remote_connect_succ"));
             } else {
               new Notice(t("settings_remote_connect_fail"));
@@ -780,9 +788,24 @@ export class MynaSyncSettingTab extends PluginSettingTab {
 
     const advDiv = createCollapsibleSection(containerEl, t("settings_adv"));
 
-    new Setting(advDiv)
+    const formatSkipLargeFilesDesc = (): string => {
+      const base = t("settings_skiplargefiles_desc");
+      const serverMB = this.plugin.serverMaxFileMB;
+      if (serverMB === undefined || serverMB <= 0) {
+        return base;
+      }
+      const serverBytes = serverMB * 1024 * 1024;
+      const selectedBytes = this.plugin.settings.skipSizeLargerThan ?? -1;
+      const annotation = `Server limit: ${serverMB} MB.`;
+      if (selectedBytes > serverBytes) {
+        return `${base} ${annotation} Warning: Your selected threshold exceeds the server's ${serverMB} MB limit; files larger than ${serverMB} MB will still be skipped.`;
+      }
+      return `${base} ${annotation}`;
+    };
+
+    const skipLargeFilesSetting = new Setting(advDiv)
       .setName(t("settings_skiplargefiles"))
-      .setDesc(t("settings_skiplargefiles_desc"))
+      .setDesc(formatSkipLargeFilesDesc())
       .addDropdown((dropdown) => {
         dropdown.addOption("-1", t("settings_skiplargefiles_notset"));
 
@@ -795,6 +818,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           .onChange(async (val) => {
             this.plugin.settings.skipSizeLargerThan = Number.parseInt(val);
             await this.plugin.saveSettings();
+            skipLargeFilesSetting.setDesc(formatSkipLargeFilesDesc());
           });
       });
 

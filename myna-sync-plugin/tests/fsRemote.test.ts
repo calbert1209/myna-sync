@@ -981,4 +981,57 @@ describe("FakeFsRemote tests", () => {
     assert.equal(actual.byteLength, totalSize);
     assert.deepEqual(new Uint8Array(actual), new Uint8Array(expected));
   });
+
+  it("caches and exposes maxFileMB and maxFileBytes (1024*1024) from /v1/me via getServerLimits and fetchServerLimits", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
+
+    // Before fetching /v1/me, limits are unknown
+    assert.deepEqual(fs.getServerLimits(), {
+      maxFileMB: undefined,
+      maxFileBytes: undefined,
+    });
+
+    let meCalls = 0;
+    activeHandler = async (req) => {
+      if (req.method === "GET" && req.url.endsWith("/v1/me")) {
+        meCalls++;
+        return jsonResponse(200, { userId: "alice", maxFileMB: 5 });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const limits = await fs.fetchServerLimits();
+    assert.equal(meCalls, 1);
+    assert.deepEqual(limits, {
+      maxFileMB: 5,
+      maxFileBytes: 5 * 1024 * 1024,
+    });
+    assert.deepEqual(fs.getServerLimits(), {
+      maxFileMB: 5,
+      maxFileBytes: 5 * 1024 * 1024,
+    });
+
+    // Subsequent fetchServerLimits() uses cached value without extra /v1/me call
+    const cached = await fs.fetchServerLimits();
+    assert.equal(meCalls, 1);
+    assert.equal(cached.maxFileBytes, 5 * 1024 * 1024);
+
+    // maxFileMB: 0 means unbounded (maxFileBytes: undefined)
+    const fsUnbounded = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
+    activeHandler = async (req) => {
+      if (req.method === "GET" && req.url.endsWith("/v1/me")) {
+        return jsonResponse(200, { userId: "bob", maxFileMB: 0 });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+    const unbounded = await fsUnbounded.fetchServerLimits();
+    assert.deepEqual(unbounded, {
+      maxFileMB: 0,
+      maxFileBytes: undefined,
+    });
+  });
 });

@@ -219,6 +219,13 @@ function fromServerObjectToEntity(
   };
 }
 
+const MEBIBYTE = 1024 * 1024;
+
+export interface ServerLimits {
+  maxFileMB: number | undefined;
+  maxFileBytes: number | undefined;
+}
+
 export class FakeFsRemote extends FakeFs {
   readonly config: RemoteConfig;
   readonly endpointUrl: string;
@@ -228,6 +235,7 @@ export class FakeFsRemote extends FakeFs {
   private readonly configuredVaultId: string;
   private activeVaultId: string;
   private cachedUserId?: string;
+  private cachedMaxFileMB?: number;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
 
@@ -322,7 +330,30 @@ export class FakeFsRemote extends FakeFs {
       throw new Error("Server /v1/me response did not include userId");
     }
     this.cachedUserId = data.userId;
+    if (
+      typeof data.maxFileMB === "number" &&
+      Number.isFinite(data.maxFileMB) &&
+      data.maxFileMB >= 0
+    ) {
+      this.cachedMaxFileMB = data.maxFileMB;
+    }
     return data;
+  }
+
+  getServerLimits(): ServerLimits {
+    const maxFileMB = this.cachedMaxFileMB;
+    const maxFileBytes =
+      maxFileMB !== undefined && maxFileMB > 0
+        ? maxFileMB * MEBIBYTE
+        : undefined;
+    return { maxFileMB, maxFileBytes };
+  }
+
+  async fetchServerLimits(): Promise<ServerLimits> {
+    if (this.cachedMaxFileMB === undefined) {
+      await this.fetchMe();
+    }
+    return this.getServerLimits();
   }
 
   async listVaults(): Promise<VaultInfo[]> {
