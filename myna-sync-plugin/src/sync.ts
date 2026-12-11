@@ -27,6 +27,7 @@ import {
 } from "./metadataOnRemote";
 import {
   atWhichLevel,
+  buildConflictFilename,
   getFolderLevels,
   getParentFolder,
   isHiddenPath,
@@ -755,7 +756,12 @@ const getSyncPlanInplace = async (
             if (prevSync === undefined) {
               // Didn't exist means both are new
               if (syncDirection === "bidirectional") {
-                if (conflictAction === "keep_larger") {
+                if (conflictAction === "keep_both") {
+                  mixedEntry.decisionBranch = 28;
+                  mixedEntry.decision = "conflict_created_then_keep_both";
+                  mixedEntry.change = true;
+                  keptFolder.add(getParentFolder(key));
+                } else if (conflictAction === "keep_larger") {
                   if (local.sizeEnc! >= remote.sizeEnc!) {
                     mixedEntry.decisionBranch = 13;
                     mixedEntry.decision = "conflict_created_then_keep_local";
@@ -808,7 +814,12 @@ const getSyncPlanInplace = async (
             } else {
               // Both exist but don't compare means both are modified
               if (syncDirection === "bidirectional") {
-                if (conflictAction === "keep_larger") {
+                if (conflictAction === "keep_both") {
+                  mixedEntry.decisionBranch = 29;
+                  mixedEntry.decision = "conflict_modified_then_keep_both";
+                  mixedEntry.change = true;
+                  keptFolder.add(getParentFolder(key));
+                } else if (conflictAction === "keep_larger") {
                   if (local.sizeEnc! >= remote.sizeEnc!) {
                     mixedEntry.decisionBranch = 18;
                     mixedEntry.decision = "conflict_modified_then_keep_local";
@@ -1210,9 +1221,11 @@ const splitFourStepsOnEntityMappings = (
       val.decision === "remote_is_modified_then_pull" ||
       val.decision === "local_is_created_then_push" ||
       val.decision === "remote_is_created_then_pull" ||
+      val.decision === "conflict_created_then_keep_both" ||
       val.decision === "conflict_created_then_keep_local" ||
       val.decision === "conflict_created_then_keep_remote" ||
       val.decision === "conflict_created_then_smart_conflict" ||
+      val.decision === "conflict_modified_then_keep_both" ||
       val.decision === "conflict_modified_then_keep_local" ||
       val.decision === "conflict_modified_then_keep_remote" ||
       val.decision === "conflict_modified_then_smart_conflict"
@@ -1274,7 +1287,7 @@ const dispatchOperationToActualV3 = async (
   fsLocal: FakeFs,
   fsEncrypt: FakeFsEncrypt,
   db: InternalDBs
-) => {
+): Promise<{ createdConflictCopy: boolean }> => {
   if (r.decision === "only_history") {
     await clearPrevSyncRecordByVaultAndProfile(
       db,
@@ -1371,6 +1384,51 @@ const dispatchOperationToActualV3 = async (
       r.key
     );
   } else if (
+    r.decision === "conflict_created_then_keep_both" ||
+    r.decision === "conflict_modified_then_keep_both"
+  ) {
+    if (r.key.endsWith("/")) {
+      await fsLocal.mkdir(r.key);
+      await upsertPrevSyncRecordByVaultAndProfile(
+        db,
+        vaultRandomID,
+        profileID,
+        r.remote!
+      );
+      return { createdConflictCopy: false };
+    }
+
+    const conflictKey = buildConflictFilename(r.key);
+    const localStat = await fsLocal.stat(r.key);
+    const localContent = await fsLocal.readFile(r.key);
+    const localMtime = localStat.mtimeCli ?? Date.now();
+    const localCtime = localStat.ctimeCli ?? localMtime;
+
+    await fsLocal.writeFile(conflictKey, localContent, localMtime, localCtime);
+    const conflictMtimeCli =
+      (await fsLocal.stat(conflictKey)).mtimeCli ?? localMtime;
+    const { entity: conflictEntity } = await copyFileOrFolder(
+      conflictKey,
+      fsLocal,
+      fsEncrypt
+    );
+    fullfillMTimeOfRemoteEntityInplace(conflictEntity, conflictMtimeCli);
+    await upsertPrevSyncRecordByVaultAndProfile(
+      db,
+      vaultRandomID,
+      profileID,
+      conflictEntity
+    );
+
+    await copyFile(r.key, fsEncrypt, fsLocal);
+    await upsertPrevSyncRecordByVaultAndProfile(
+      db,
+      vaultRandomID,
+      profileID,
+      r.remote!
+    );
+    return { createdConflictCopy: true };
+  } else if (
     r.decision === "conflict_created_then_smart_conflict" ||
     r.decision === "conflict_modified_then_smart_conflict"
   ) {
@@ -1435,6 +1493,7 @@ const dispatchOperationToActualV3 = async (
   } else {
     throw Error(`don't know how to dispatch decision: ${JSON.stringify(r)}`);
   }
+  return { createdConflictCopy: false };
 };
 
 export const doActualSync = async (
@@ -1522,6 +1581,7 @@ export const doActualSync = async (
   ];
 
   let realCounter = 0;
+  let conflictCopyCount = 0;
   for (let i = 0; i < nested.length; ++i) {
     profiler?.addIndent();
     profiler?.insert(`doActualSync: step ${i} start`);
@@ -1556,7 +1616,7 @@ export const doActualSync = async (
             realCounter += 1;
           }
 
-          await dispatchOperationToActualV3(
+          const dispatchRes = await dispatchOperationToActualV3(
             key,
             vaultRandomID,
             profileID,
@@ -1565,6 +1625,9 @@ export const doActualSync = async (
             fsEncrypt,
             db
           );
+          if (dispatchRes.createdConflictCopy) {
+            conflictCopyCount += 1;
+          }
         };
 
         queue.add(fn).catch((e) => {
@@ -1596,6 +1659,7 @@ export const doActualSync = async (
 
   profiler?.insert(`doActualSync: exit`);
   profiler?.removeIndent();
+  return { conflictCopyCount };
 };
 
 export type SyncStatusType =
@@ -1643,6 +1707,7 @@ export async function syncer(
 
   let everythingOk = true;
   let step = 0;
+  let conflictCopyCount = 0;
 
   try {
     await notifyFunc?.(triggerSource, step);
@@ -1714,7 +1779,7 @@ export async function syncer(
     mixedEntityMappings = await getSyncPlanInplace(
       mixedEntityMappings,
       settings.skipSizeLargerThan ?? -1,
-      settings.conflictAction ?? "keep_newer",
+      settings.conflictAction ?? "keep_both",
       settings.syncDirection ?? "bidirectional",
       profiler,
       settings,
@@ -1742,7 +1807,7 @@ export async function syncer(
       await notifyFunc?.(triggerSource, step);
       await ribboonFunc?.(triggerSource, step);
       await statusBarFunc?.(triggerSource, step, everythingOk);
-      await doActualSync(
+      const syncRes = await doActualSync(
         mixedEntityMappings,
         fsLocal,
         fsEncrypt,
@@ -1753,10 +1818,11 @@ export async function syncer(
         getProtectModifyPercentageErrorStrFunc,
         db,
         profiler,
-        settings.conflictAction ?? "keep_newer",
+        settings.conflictAction ?? "keep_both",
         triggerSource,
         callbackSyncProcess
       );
+      conflictCopyCount = syncRes.conflictCopyCount;
       profiler?.insert(`finish step${step} (actual sync)`);
     } else {
       await notifyFunc?.(triggerSource, step);
@@ -1784,4 +1850,5 @@ export async function syncer(
 
   console.info(`ending sync.`);
   markIsSyncingFunc(false);
+  return { conflictCopyCount };
 }

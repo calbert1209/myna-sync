@@ -491,3 +491,58 @@ describe("Misc: Dropbox: should fix the folder name cases", () => {
     assert.deepEqual(misc.fixEntityListCasesInplace(input), output);
   });
 });
+
+describe("Misc: buildConflictFilename", () => {
+  const ts = Date.UTC(2026, 11, 10, 14, 30, 22); // 2026-12-10-143022 UTC
+
+  it("inserts conflict timestamp before extension and preserves directory", () => {
+    assert.equal(
+      misc.buildConflictFilename("Note.md", ts),
+      "Note (conflict 2026-12-10-143022).md"
+    );
+    assert.equal(
+      misc.buildConflictFilename("Daily/2026-12-10.md", ts),
+      "Daily/2026-12-10 (conflict 2026-12-10-143022).md"
+    );
+  });
+
+  it("handles extensionless, dotfiles, and multi-dot filenames", () => {
+    assert.equal(
+      misc.buildConflictFilename("Makefile", ts),
+      "Makefile (conflict 2026-12-10-143022)"
+    );
+    assert.equal(
+      misc.buildConflictFilename(".gitignore", ts),
+      ".gitignore (conflict 2026-12-10-143022)"
+    );
+    assert.equal(
+      misc.buildConflictFilename("archive.tar.gz", ts),
+      "archive.tar (conflict 2026-12-10-143022).gz"
+    );
+  });
+
+  it("replaces an existing conflict suffix instead of stacking", () => {
+    const newerTs = Date.UTC(2026, 11, 11, 9, 5, 1); // 2026-12-11-090501 UTC
+    assert.equal(
+      misc.buildConflictFilename(
+        "Note (conflict 2026-12-10-143022).md",
+        newerTs
+      ),
+      "Note (conflict 2026-12-11-090501).md"
+    );
+    assert.equal(
+      misc.buildConflictFilename(
+        "folder/Makefile (conflict 2026-12-10-143022)",
+        newerTs
+      ),
+      "folder/Makefile (conflict 2026-12-11-090501)"
+    );
+  });
+
+  it("advances timestamp by 1s if replacing an existing conflict suffix at the exact same second", () => {
+    assert.equal(
+      misc.buildConflictFilename("Note (conflict 2026-12-10-143022).md", ts),
+      "Note (conflict 2026-12-10-143023).md"
+    );
+  });
+});

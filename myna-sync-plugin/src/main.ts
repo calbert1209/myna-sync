@@ -60,7 +60,7 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   onlyAllowPaths: [],
   enableStatusBarInfo: true,
   deleteToWhere: "system",
-  conflictAction: "keep_newer",
+  conflictAction: "keep_both",
   howToCleanEmptyFolder: "clean_both",
   protectModifyPercentage: 50,
   syncDirection: "bidirectional",
@@ -386,7 +386,7 @@ export class MynaSyncPlugin extends Plugin {
 
     const configSaver = async () => await this.saveSettings();
 
-    await syncer(
+    const syncRes = await syncer(
       fsLocal,
       fsRemote,
       fsEncrypt,
@@ -407,6 +407,14 @@ export class MynaSyncPlugin extends Plugin {
       statusBarFunc,
       callbackSyncProcess
     );
+    if (syncRes.conflictCopyCount > 0) {
+      new Notice(
+        t("syncrun_conflict_copies_created", {
+          count: `${syncRes.conflictCopyCount}`,
+        }),
+        8 * 1000
+      );
+    }
 
     fsEncrypt.closeResources();
     (profiler as Profiler | undefined)?.clear();
@@ -659,7 +667,7 @@ export class MynaSyncPlugin extends Plugin {
     this.settings.logToDB = false; // deprecated as of 20240113
 
     if (this.settings.conflictAction === undefined) {
-      this.settings.conflictAction = "keep_newer";
+      this.settings.conflictAction = "keep_both";
     }
     if (this.settings.howToCleanEmptyFolder === undefined) {
       this.settings.howToCleanEmptyFolder = "clean_both";

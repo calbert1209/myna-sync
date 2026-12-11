@@ -633,8 +633,11 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       const currentConflictAction =
         this.plugin.settings.conflictAction === "keep_larger"
           ? "keep_larger"
-          : "keep_newer";
+          : this.plugin.settings.conflictAction === "keep_newer"
+            ? "keep_newer"
+            : "keep_both";
       dropdown
+        .addOption("keep_both", t("settings_conflictaction_keep_both"))
         .addOption("keep_newer", t("settings_conflictaction_keep_newer"))
         .addOption("keep_larger", t("settings_conflictaction_keep_larger"))
         .setValue(currentConflictAction)

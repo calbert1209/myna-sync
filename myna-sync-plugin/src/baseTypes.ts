@@ -101,6 +101,7 @@ export type RemotelySavePluginSettings = MynaSyncPluginSettings;
 export type EmptyFolderCleanType = "skip" | "clean_both";
 
 export type ConflictActionType =
+  | "keep_both"
   | "keep_newer"
   | "keep_larger"
   | "smart_conflict";
@@ -116,10 +117,12 @@ export type DecisionTypeForMixedEntity =
   | "remote_is_created_too_large_then_do_nothing"
   | "local_is_deleted_thus_also_delete_remote"
   | "remote_is_deleted_thus_also_delete_local"
+  | "conflict_created_then_keep_both"
   | "conflict_created_then_keep_local"
   | "conflict_created_then_keep_remote"
   | "conflict_created_then_smart_conflict"
   | "conflict_created_then_do_nothing"
+  | "conflict_modified_then_keep_both"
   | "conflict_modified_then_keep_local"
   | "conflict_modified_then_keep_remote"
   | "conflict_modified_then_smart_conflict"

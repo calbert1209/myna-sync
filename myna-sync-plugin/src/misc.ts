@@ -853,3 +853,41 @@ export const checkValidName = (x: string) => {
     result: true,
   };
 };
+
+const CONFLICT_SUFFIX_RE = / \(conflict \d{4}-\d{2}-\d{2}-\d{6}\)$/;
+
+const formatConflictTimestamp = (ms: number): string => {
+  const d = new Date(ms);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(
+    d.getUTCDate()
+  )}-${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}${pad2(
+    d.getUTCSeconds()
+  )}`;
+};
+
+/**
+ * Builds a deterministic conflict copy filename for a vault-relative file key,
+ * preserving directory and extension while replacing any existing conflict suffix.
+ */
+export const buildConflictFilename = (
+  key: string,
+  timestamp: Date | number = Date.now()
+): string => {
+  const ms = typeof timestamp === "number" ? timestamp : timestamp.getTime();
+  const lastSlash = key.lastIndexOf("/");
+  const dir = lastSlash >= 0 ? key.slice(0, lastSlash + 1) : "";
+  const filename = lastSlash >= 0 ? key.slice(lastSlash + 1) : key;
+
+  const lastDot = filename.lastIndexOf(".");
+  const hasExt = lastDot > 0;
+  const rawStem = hasExt ? filename.slice(0, lastDot) : filename;
+  const ext = hasExt ? filename.slice(lastDot) : "";
+
+  const baseStem = rawStem.replace(CONFLICT_SUFFIX_RE, "");
+  let candidate = `${dir}${baseStem} (conflict ${formatConflictTimestamp(ms)})${ext}`;
+  if (candidate === key) {
+    candidate = `${dir}${baseStem} (conflict ${formatConflictTimestamp(ms + 1000)})${ext}`;
+  }
+  return candidate;
+};

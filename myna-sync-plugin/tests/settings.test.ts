@@ -771,4 +771,27 @@ describe("settings UI and vault management", () => {
     );
     assert.ok(notices.some((n) => n.includes("401")));
   });
+
+  it("should surface keep_both as default in Conflict Action dropdown alongside keep_newer and keep_larger", async () => {
+    const { app, plugin, getSavedCount } = createHarness();
+    const tab = new settingsModule.MynaSyncSettingTab(
+      app as never,
+      plugin as never
+    );
+    tab.display();
+
+    const conflictSetting = findSetting("Action For Conflict");
+    const dropdown = conflictSetting.dropdowns[0];
+    assert.ok(dropdown, "Conflict Action dropdown should exist");
+
+    assert.deepEqual(
+      dropdown.options.map((o) => o.value),
+      ["keep_both", "keep_newer", "keep_larger"]
+    );
+    assert.equal(dropdown.value, "keep_both");
+
+    await dropdown.triggerChange("keep_newer");
+    assert.equal(plugin.settings.conflictAction, "keep_newer");
+    assert.equal(getSavedCount(), 1);
+  });
 });

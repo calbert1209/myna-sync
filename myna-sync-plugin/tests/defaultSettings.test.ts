@@ -159,4 +159,29 @@ describe("DEFAULT_SETTINGS tests", () => {
       false
     );
   });
+
+  it("should default conflictAction to 'keep_both' and preserve explicit 'keep_newer'/'keep_larger' on load", async () => {
+    assert.equal(DEFAULT_SETTINGS.conflictAction, "keep_both");
+
+    const loadWith = async (data: Record<string, unknown>) => {
+      const pluginMock = {
+        settings: undefined as unknown as MynaSyncPluginSettings,
+        loadData: async () => data,
+        saveData: async () => {},
+        saveSettings: MynaSyncPlugin.prototype.saveSettings,
+      };
+      await MynaSyncPlugin.prototype.loadSettings.call(pluginMock);
+      return pluginMock.settings.conflictAction;
+    };
+
+    assert.equal(await loadWith({}), "keep_both");
+    assert.equal(
+      await loadWith({ conflictAction: "keep_newer" }),
+      "keep_newer"
+    );
+    assert.equal(
+      await loadWith({ conflictAction: "keep_larger" }),
+      "keep_larger"
+    );
+  });
 });
