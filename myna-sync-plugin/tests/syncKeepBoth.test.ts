@@ -254,19 +254,15 @@ describe("syncer keep_both conflict resolution", () => {
     (globalThis as { window?: unknown }).window = origWindow;
   });
 
-  it("preserves both Daily Notes on conflict_created and produces zero ops on immediate second sync", async () => {
-    const fsLocal = new InMemoryFs("local");
-    const fsRemote = new InMemoryFs("remote");
-    const fsEncrypt = new FakeFsEncrypt(fsRemote, "", "openssl-base64");
-    const db = createInMemoryDBs();
-
-    fsLocal.seedFile("Daily/2026-12-11.md", "Device A morning note", 1000);
-    fsRemote.seedFile("Daily/2026-12-11.md", "Device B morning note", 2000);
-
-    const settings = makeSettings({ conflictAction: "keep_both" });
-    const ops1: string[] = [];
-
-    const result1 = await syncer(
+  const runSync = async (
+    fsLocal: InMemoryFs,
+    fsRemote: InMemoryFs,
+    fsEncrypt: FakeFsEncrypt,
+    db: InternalDBs,
+    settings: MynaSyncPluginSettings,
+    onProgress?: (key: string, decision: string) => void
+  ) =>
+    await syncer(
       fsLocal,
       fsRemote,
       fsEncrypt,
@@ -287,7 +283,38 @@ describe("syncer keep_both conflict resolution", () => {
       },
       undefined,
       undefined,
-      (_s: unknown, _c: number, _t: number, key: string, decision: string) => {
+      onProgress
+        ? (
+            _s: unknown,
+            _c: number,
+            _t: number,
+            key: string,
+            decision: string
+          ) => {
+            onProgress(key, decision);
+          }
+        : undefined
+    );
+
+  it("preserves both Daily Notes on conflict_created and produces zero ops on immediate second sync", async () => {
+    const fsLocal = new InMemoryFs("local");
+    const fsRemote = new InMemoryFs("remote");
+    const fsEncrypt = new FakeFsEncrypt(fsRemote, "", "openssl-base64");
+    const db = createInMemoryDBs();
+
+    fsLocal.seedFile("Daily/2026-12-11.md", "Device A morning note", 1000);
+    fsRemote.seedFile("Daily/2026-12-11.md", "Device B morning note", 2000);
+
+    const settings = makeSettings({ conflictAction: "keep_both" });
+    const ops1: string[] = [];
+
+    const result1 = await runSync(
+      fsLocal,
+      fsRemote,
+      fsEncrypt,
+      db,
+      settings,
+      (key, decision) => {
         ops1.push(`${key}:${decision}`);
       }
     );
@@ -317,28 +344,13 @@ describe("syncer keep_both conflict resolution", () => {
 
     // Second sync immediately after must produce zero operations
     const ops2: string[] = [];
-    const result2 = await syncer(
+    const result2 = await runSync(
       fsLocal,
       fsRemote,
       fsEncrypt,
-      undefined,
       db,
-      "manual",
-      "profile-1",
-      "vault-1",
-      ".obsidian",
       settings,
-      "0.1.0",
-      async () => {},
-      () => "abort",
-      () => {},
-      undefined,
-      async (_s, err) => {
-        throw err;
-      },
-      undefined,
-      undefined,
-      (_s: unknown, _c: number, _t: number, key: string, decision: string) => {
+      (key, decision) => {
         if (
           decision !== "equal" &&
           decision !== "folder_existed_both_then_do_nothing"
@@ -362,26 +374,7 @@ describe("syncer keep_both conflict resolution", () => {
 
     // Initial sync: seed Note.md on local and sync to encrypted remote
     fsLocal.seedFile("Note.md", "v1 shared", 1000);
-    const resInit = await syncer(
-      fsLocal,
-      fsRemote,
-      fsEncrypt1,
-      undefined,
-      db,
-      "manual",
-      "profile-1",
-      "vault-1",
-      ".obsidian",
-      settings,
-      "0.1.0",
-      async () => {},
-      () => "abort",
-      () => {},
-      undefined,
-      async (_s, err) => {
-        throw err;
-      }
-    );
+    const resInit = await runSync(fsLocal, fsRemote, fsEncrypt1, db, settings);
     assert.equal(resInit.conflictCopyCount, 0);
     assert.equal(fsRemote.listFileKeys().length, 1);
     const origEncKey = fsRemote.listFileKeys()[0];
@@ -403,25 +396,12 @@ describe("syncer keep_both conflict resolution", () => {
     );
 
     const fsEncrypt2 = new FakeFsEncrypt(fsRemote, password, "openssl-base64");
-    const resConflict = await syncer(
+    const resConflict = await runSync(
       fsLocal,
       fsRemote,
       fsEncrypt2,
-      undefined,
       db,
-      "manual",
-      "profile-1",
-      "vault-1",
-      ".obsidian",
-      settings,
-      "0.1.0",
-      async () => {},
-      () => "abort",
-      () => {},
-      undefined,
-      async (_s, err) => {
-        throw err;
-      }
+      settings
     );
 
     assert.equal(resConflict.conflictCopyCount, 1);
@@ -445,28 +425,13 @@ describe("syncer keep_both conflict resolution", () => {
     // Immediate second sync under E2EE must produce zero real operations
     const fsEncrypt3 = new FakeFsEncrypt(fsRemote, password, "openssl-base64");
     const opsAfter: string[] = [];
-    const resAfter = await syncer(
+    const resAfter = await runSync(
       fsLocal,
       fsRemote,
       fsEncrypt3,
-      undefined,
       db,
-      "manual",
-      "profile-1",
-      "vault-1",
-      ".obsidian",
       settings,
-      "0.1.0",
-      async () => {},
-      () => "abort",
-      () => {},
-      undefined,
-      async (_s, err) => {
-        throw err;
-      },
-      undefined,
-      undefined,
-      (_s: unknown, _c: number, _t: number, key: string, decision: string) => {
+      (key, decision) => {
         if (
           decision !== "equal" &&
           decision !== "folder_existed_both_then_do_nothing"

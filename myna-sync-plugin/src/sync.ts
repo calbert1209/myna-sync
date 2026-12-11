@@ -1509,7 +1509,8 @@ export const doActualSync = async (
   profiler: Profiler | undefined,
   conflictAction: ConflictActionType,
   triggerSource: SyncTriggerSourceType,
-  callbackSyncProcess?: any
+  callbackSyncProcess?: any,
+  onConflictCopyCreated?: () => void
 ) => {
   profiler?.addIndent();
   profiler?.insert("doActualSync: enter");
@@ -1627,6 +1628,7 @@ export const doActualSync = async (
           );
           if (dispatchRes.createdConflictCopy) {
             conflictCopyCount += 1;
+            onConflictCopyCreated?.();
           }
         };
 
@@ -1776,10 +1778,11 @@ export async function syncer(
     );
     profiler?.insert(`finish step${step} (build partial mixedEntity)`);
 
+    const resolvedConflictAction = settings.conflictAction ?? "keep_both";
     mixedEntityMappings = await getSyncPlanInplace(
       mixedEntityMappings,
       settings.skipSizeLargerThan ?? -1,
-      settings.conflictAction ?? "keep_both",
+      resolvedConflictAction,
       settings.syncDirection ?? "bidirectional",
       profiler,
       settings,
@@ -1807,7 +1810,7 @@ export async function syncer(
       await notifyFunc?.(triggerSource, step);
       await ribboonFunc?.(triggerSource, step);
       await statusBarFunc?.(triggerSource, step, everythingOk);
-      const syncRes = await doActualSync(
+      await doActualSync(
         mixedEntityMappings,
         fsLocal,
         fsEncrypt,
@@ -1818,11 +1821,13 @@ export async function syncer(
         getProtectModifyPercentageErrorStrFunc,
         db,
         profiler,
-        settings.conflictAction ?? "keep_both",
+        resolvedConflictAction,
         triggerSource,
-        callbackSyncProcess
+        callbackSyncProcess,
+        () => {
+          conflictCopyCount += 1;
+        }
       );
-      conflictCopyCount = syncRes.conflictCopyCount;
       profiler?.insert(`finish step${step} (actual sync)`);
     } else {
       await notifyFunc?.(triggerSource, step);
