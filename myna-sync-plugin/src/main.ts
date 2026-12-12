@@ -413,7 +413,12 @@ export class MynaSyncPlugin extends Plugin {
       errNotifyFunc,
       ribboonFunc,
       statusBarFunc,
-      callbackSyncProcess
+      callbackSyncProcess,
+      {
+        isWin: Platform.isWin,
+        isMacOS: Platform.isMacOS,
+        isIosApp: Platform.isIosApp,
+      }
     );
     if (syncRes.serverMaxFileMB !== undefined) {
       this.serverMaxFileMB = syncRes.serverMaxFileMB;
@@ -431,6 +436,20 @@ export class MynaSyncPlugin extends Plugin {
       new Notice(
         `Skipped ${syncRes.skippedTooLargeFiles.length} file(s) exceeding server limit (${syncRes.serverMaxFileMB} MB): ${preview}${extra}`,
         10 * 1000
+      );
+    }
+    if (syncRes.skippedIncompatiblePaths.length > 0) {
+      const preview = syncRes.skippedIncompatiblePaths
+        .slice(0, 3)
+        .map((s) => `${s.path} (${s.reason})`)
+        .join(", ");
+      const extra =
+        syncRes.skippedIncompatiblePaths.length > 3
+          ? ` (+${syncRes.skippedIncompatiblePaths.length - 3} more)`
+          : "";
+      new Notice(
+        `Skipped ${syncRes.skippedIncompatiblePaths.length} incompatible remote file(s): ${preview}${extra}. Rename them on the originating device to sync.`,
+        12 * 1000
       );
     }
     if (syncRes.conflictCopyCount > 0) {

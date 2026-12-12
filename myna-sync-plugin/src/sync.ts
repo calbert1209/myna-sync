@@ -36,6 +36,11 @@ import {
   roughSizeOfObject,
   unixTimeToStr,
 } from "./misc";
+import {
+  type PlatformFlags,
+  findCaseCollisions,
+  validateRemotePathForPlatform,
+} from "./pathCompat";
 import type { Profiler } from "./profiler";
 
 const copyEntityAndFixTimeFormat = (
@@ -1161,6 +1166,7 @@ const splitFourStepsOnEntityMappings = (
     if (
       val.decision === "local_is_created_too_large_then_do_nothing" ||
       val.decision === "remote_is_created_too_large_then_do_nothing" ||
+      val.decision === "remote_is_incompatible_then_do_nothing" ||
       val.decision === "folder_to_skip"
     ) {
       // pass
@@ -1299,6 +1305,7 @@ const dispatchOperationToActualV3 = async (
   } else if (
     r.decision === "local_is_created_too_large_then_do_nothing" ||
     r.decision === "remote_is_created_too_large_then_do_nothing" ||
+    r.decision === "remote_is_incompatible_then_do_nothing" ||
     r.decision === "folder_to_skip"
   ) {
     // !! no actual sync being kept happens,
@@ -1511,7 +1518,8 @@ export const doActualSync = async (
   conflictAction: ConflictActionType,
   triggerSource: SyncTriggerSourceType,
   callbackSyncProcess?: any,
-  onConflictCopyCreated?: () => void
+  onConflictCopyCreated?: () => void,
+  onIncompatiblePathSkipped?: (skipped: SkippedIncompatiblePath) => void
 ) => {
   profiler?.addIndent();
   profiler?.insert("doActualSync: enter");
@@ -1634,6 +1642,15 @@ export const doActualSync = async (
         };
 
         queue.add(fn).catch((e) => {
+          if (isPullToLocalDecision(val) && isLocalPathWriteError(e)) {
+            const reason =
+              e instanceof Error ? e.message : String(e ?? "invalid path");
+            console.warn(
+              `Skipping remote path "${key}" due to local filesystem error: ${reason}`
+            );
+            onIncompatiblePathSkipped?.({ path: key, reason });
+            return;
+          }
           const msg = `${key}: ${e.message}`;
           potentialErrors.push(new Error(msg));
           if (potentialErrors.length >= 3) {
@@ -1706,6 +1723,66 @@ const UPLOAD_DECISIONS = new Set<string>([
   "conflict_modified_then_smart_conflict",
 ]);
 
+const PULL_TO_LOCAL_DECISIONS = new Set<string>([
+  "remote_is_created_then_pull",
+  "remote_is_modified_then_pull",
+  "conflict_created_then_keep_remote",
+  "conflict_modified_then_keep_remote",
+  "conflict_created_then_keep_both",
+  "conflict_modified_then_keep_both",
+  "folder_existed_remote_then_also_create_local",
+  "folder_to_be_created",
+]);
+
+function isPullToLocalDecision(entry: MixedEntity): boolean {
+  if (!entry.decision) {
+    return false;
+  }
+  if (PULL_TO_LOCAL_DECISIONS.has(entry.decision)) {
+    return true;
+  }
+  if (
+    entry.decision === "conflict_created_then_smart_conflict" ||
+    entry.decision === "conflict_modified_then_smart_conflict"
+  ) {
+    const localTime = entry.local?.mtimeCli ?? entry.local?.mtimeSvr ?? 0;
+    const remoteTime = entry.remote?.mtimeCli ?? entry.remote?.mtimeSvr ?? 0;
+    return remoteTime > localTime;
+  }
+  return false;
+}
+
+export interface SkippedIncompatiblePath {
+  path: string;
+  reason: string;
+}
+
+function isLocalPathWriteError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const maybeErr = err as {
+    code?: unknown;
+    message?: unknown;
+    cause?: unknown;
+  };
+  if (maybeErr.code === "ENOENT" || maybeErr.code === "EINVAL") {
+    return true;
+  }
+  if (typeof maybeErr.message === "string") {
+    if (
+      /\bENOENT\b/.test(maybeErr.message) ||
+      /\bEINVAL\b/.test(maybeErr.message)
+    ) {
+      return true;
+    }
+  }
+  if (maybeErr.cause !== undefined && maybeErr.cause !== err) {
+    return isLocalPathWriteError(maybeErr.cause);
+  }
+  return false;
+}
+
 /**
  * Every input variable should be mockable, so that testable.
  */
@@ -1732,7 +1809,8 @@ export async function syncer(
     step: number,
     everythingOk: boolean
   ) => any,
-  callbackSyncProcess?: any
+  callbackSyncProcess?: any,
+  platform?: PlatformFlags
 ) {
   console.info(`starting sync.`);
   markIsSyncingFunc(true);
@@ -1743,6 +1821,7 @@ export async function syncer(
   let serverMaxFileMB: number | undefined;
   let serverMaxFileBytes: number | undefined;
   const skippedTooLargeFiles: string[] = [];
+  const skippedIncompatiblePaths: SkippedIncompatiblePath[] = [];
 
   try {
     await notifyFunc?.(triggerSource, step);
@@ -1865,6 +1944,29 @@ export async function syncer(
         }
       }
     }
+    const remoteKeys = remoteEntityList
+      .map((e) => e.key)
+      .filter((k): k is string => k !== undefined);
+    const caseCollisions = findCaseCollisions(remoteKeys, platform);
+    for (const [key, entry] of Object.entries(mixedEntityMappings)) {
+      if (key === "/$@meta" || !entry.change) {
+        continue;
+      }
+      if (isPullToLocalDecision(entry)) {
+        const compatReason =
+          validateRemotePathForPlatform(key, platform) ??
+          caseCollisions.get(key) ??
+          null;
+        if (compatReason !== null) {
+          entry.change = false;
+          entry.decision = "remote_is_incompatible_then_do_nothing";
+          skippedIncompatiblePaths.push({ path: key, reason: compatReason });
+          console.warn(
+            `Skipping incompatible remote path "${key}": ${compatReason}`
+          );
+        }
+      }
+    }
     console.debug(`mixedEntityMappings:`);
     console.debug(mixedEntityMappings); // for debugging
     profiler?.insert("finish building full sync plan");
@@ -1902,6 +2004,9 @@ export async function syncer(
         callbackSyncProcess,
         () => {
           conflictCopyCount += 1;
+        },
+        (skipped) => {
+          skippedIncompatiblePaths.push(skipped);
         }
       );
       profiler?.insert(`finish step${step} (actual sync)`);
@@ -1931,5 +2036,10 @@ export async function syncer(
 
   console.info(`ending sync.`);
   markIsSyncingFunc(false);
-  return { conflictCopyCount, skippedTooLargeFiles, serverMaxFileMB };
+  return {
+    conflictCopyCount,
+    skippedTooLargeFiles,
+    skippedIncompatiblePaths,
+    serverMaxFileMB,
+  };
 }

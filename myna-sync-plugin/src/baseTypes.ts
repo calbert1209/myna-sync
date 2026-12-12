@@ -115,6 +115,7 @@ export type DecisionTypeForMixedEntity =
   | "remote_is_created_then_pull"
   | "local_is_created_too_large_then_do_nothing"
   | "remote_is_created_too_large_then_do_nothing"
+  | "remote_is_incompatible_then_do_nothing"
   | "local_is_deleted_thus_also_delete_remote"
   | "remote_is_deleted_thus_also_delete_local"
   | "conflict_created_then_keep_both"
