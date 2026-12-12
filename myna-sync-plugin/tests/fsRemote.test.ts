@@ -1034,4 +1034,371 @@ describe("FakeFsRemote tests", () => {
       maxFileBytes: undefined,
     });
   });
+
+  it("skips HEAD in readFile() for <=16 MB and 0-byte objects cached by walk()", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    const noteBytes = new TextEncoder().encode("hello myna-sync");
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        return jsonResponse(200, {
+          objects: [
+            {
+              key: "note.md",
+              size: noteBytes.byteLength,
+              etag: '"note-etag"',
+              mtimeCli: 1000,
+              ctimeCli: 1000,
+              mtimeSvr: 1000,
+            },
+            {
+              key: "empty.md",
+              size: 0,
+              etag: '"empty-etag"',
+              mtimeCli: 1000,
+              ctimeCli: 1000,
+              mtimeSvr: 1000,
+            },
+          ],
+          truncated: false,
+        });
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects/content"
+      ) {
+        assert.equal(url.searchParams.get("key"), "note.md");
+        return {
+          status: 200,
+          arrayBuffer: noteBytes.buffer.slice(
+            noteBytes.byteOffset,
+            noteBytes.byteOffset + noteBytes.byteLength
+          ),
+        };
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    await fs.walk();
+    recordedRequests.length = 0;
+
+    const note = await fs.readFile("note.md");
+    assert.deepEqual(new Uint8Array(note), noteBytes);
+    assert.equal(recordedRequests.length, 1);
+    assert.equal(recordedRequests[0].method, "GET");
+
+    recordedRequests.length = 0;
+    const empty = await fs.readFile("empty.md");
+    assert.equal(empty.byteLength, 0);
+    assert.equal(recordedRequests.length, 0);
+  });
+
+  it("still issues HEAD in readFile() for >16 MB cached objects and uncached keys", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    const largeSize = 17 * 1024 * 1024;
+    const largeBuffer = makeFilledBuffer(largeSize, 7);
+    const uncachedBytes = new TextEncoder().encode("uncached");
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      const key = url.searchParams.get("key");
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        return jsonResponse(200, {
+          objects: [
+            {
+              key: "large.bin",
+              size: largeSize,
+              etag: '"large-etag"',
+              mtimeCli: 1000,
+              ctimeCli: 1000,
+              mtimeSvr: 1000,
+            },
+          ],
+          truncated: false,
+        });
+      }
+      if (
+        req.method === "HEAD" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        if (key === "large.bin") {
+          return {
+            status: 200,
+            headers: {
+              "Content-Length": String(largeSize),
+              ETag: '"large-etag"',
+            },
+          };
+        }
+        if (key === "uncached.md") {
+          return {
+            status: 200,
+            headers: {
+              "Content-Length": String(uncachedBytes.byteLength),
+              ETag: '"uncached-etag"',
+            },
+          };
+        }
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects/content"
+      ) {
+        if (key === "large.bin") {
+          const match = (req.headers?.Range ?? "").match(/^bytes=(\d+)-(\d+)$/);
+          assert.ok(match, "Expected Range header for >16 MB file");
+          const start = Number.parseInt(match[1], 10);
+          const end = Number.parseInt(match[2], 10);
+          return {
+            status: 206,
+            arrayBuffer: largeBuffer.slice(start, end + 1),
+          };
+        }
+        if (key === "uncached.md") {
+          return {
+            status: 200,
+            arrayBuffer: uncachedBytes.buffer.slice(
+              uncachedBytes.byteOffset,
+              uncachedBytes.byteOffset + uncachedBytes.byteLength
+            ),
+          };
+        }
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    await fs.walk();
+    recordedRequests.length = 0;
+
+    const largeActual = await fs.readFile("large.bin");
+    assert.equal(largeActual.byteLength, largeSize);
+    assert.equal(recordedRequests.filter((r) => r.method === "HEAD").length, 1);
+    assert.equal(recordedRequests.filter((r) => r.method === "GET").length, 3);
+
+    recordedRequests.length = 0;
+    const uncachedActual = await fs.readFile("uncached.md");
+    assert.deepEqual(new Uint8Array(uncachedActual), uncachedBytes);
+    assert.deepEqual(
+      recordedRequests.map((r) => r.method),
+      ["HEAD", "GET"]
+    );
+  });
+
+  it("matches encrypted keyEnc and remote encrypted byte size in FakeFsEncrypt walk()->readFile()", async () => {
+    const origWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = { crypto: globalThis.crypto };
+    try {
+      const { FakeFsEncrypt } =
+        require("../src/fsEncrypt") as typeof import("../src/fsEncrypt");
+      const store = new Map<string, ArrayBuffer>();
+
+      activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+        const url = new URL(req.url);
+        if (
+          req.method === "GET" &&
+          url.pathname === "/v1/vaults/default/objects"
+        ) {
+          const objects = Array.from(store.entries()).map(([key, buf]) => ({
+            key,
+            size: buf.byteLength,
+            etag: '"enc-etag"',
+            mtimeCli: 1000,
+            ctimeCli: 1000,
+            mtimeSvr: 1000,
+          }));
+          return jsonResponse(200, { objects, truncated: false });
+        }
+        if (
+          req.method === "PUT" &&
+          url.pathname === "/v1/vaults/default/objects/content"
+        ) {
+          const key = url.searchParams.get("key")!;
+          const body = req.body as ArrayBuffer;
+          store.set(key, body.slice(0));
+          return jsonResponse(200, {
+            key,
+            size: body.byteLength,
+            etag: '"enc-etag"',
+            mtimeCli: 1000,
+            ctimeCli: 1000,
+            mtimeSvr: 1000,
+          });
+        }
+        if (
+          req.method === "GET" &&
+          url.pathname === "/v1/vaults/default/objects/content"
+        ) {
+          const key = url.searchParams.get("key")!;
+          const data = store.get(key);
+          if (!data) {
+            return { status: 404 };
+          }
+          return { status: 200, arrayBuffer: data.slice(0) };
+        }
+        throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+      };
+
+      const plaintext = new TextEncoder().encode("confidential encrypted note");
+      const writerRemote = new FakeFsRemote(createRemoteConfig());
+      const writerEncrypt = new FakeFsEncrypt(
+        writerRemote,
+        "test-password",
+        "openssl-base64"
+      );
+      await writerEncrypt.walk();
+      await writerEncrypt.writeFile(
+        "secret.md",
+        plaintext.buffer.slice(
+          plaintext.byteOffset,
+          plaintext.byteOffset + plaintext.byteLength
+        ),
+        1000,
+        1000
+      );
+
+      const readerRemote = new FakeFsRemote(createRemoteConfig());
+      const readerEncrypt = new FakeFsEncrypt(
+        readerRemote,
+        "test-password",
+        "openssl-base64"
+      );
+      const walked = await readerEncrypt.walk();
+      const walkedEntity = walked.find((e) => e.key === "secret.md");
+      assert.ok(walkedEntity);
+      assert.ok(walkedEntity.sizeEnc! > plaintext.byteLength);
+
+      recordedRequests.length = 0;
+      const decrypted = await readerEncrypt.readFile("secret.md");
+      assert.deepEqual(new Uint8Array(decrypted), plaintext);
+      assert.deepEqual(
+        recordedRequests.map((r) => r.method),
+        ["GET"]
+      );
+      const getUrl = new URL(recordedRequests[0].url);
+      assert.equal(getUrl.searchParams.get("key"), walkedEntity.keyEnc);
+    } finally {
+      (globalThis as { window?: unknown }).window = origWindow;
+    }
+  });
+
+  it("returns full current body when file grows after walk() and clears stale entries on next walk()", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig());
+    let walkCount = 0;
+    let currentGrowingBody = new TextEncoder().encode("hello");
+    const removedBody = new TextEncoder().encode("gone");
+
+    activeHandler = async (req): Promise<Partial<RequestUrlResponse>> => {
+      const url = new URL(req.url);
+      const key = url.searchParams.get("key");
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        walkCount++;
+        if (walkCount === 1) {
+          return jsonResponse(200, {
+            objects: [
+              {
+                key: "growing.md",
+                size: 5,
+                etag: '"v1"',
+                mtimeCli: 1000,
+                ctimeCli: 1000,
+                mtimeSvr: 1000,
+              },
+              {
+                key: "removed-next-walk.md",
+                size: 4,
+                etag: '"r1"',
+                mtimeCli: 1000,
+                ctimeCli: 1000,
+                mtimeSvr: 1000,
+              },
+            ],
+            truncated: false,
+          });
+        }
+        return jsonResponse(200, {
+          objects: [
+            {
+              key: "growing.md",
+              size: currentGrowingBody.byteLength,
+              etag: '"v2"',
+              mtimeCli: 2000,
+              ctimeCli: 1000,
+              mtimeSvr: 2000,
+            },
+          ],
+          truncated: false,
+        });
+      }
+      if (
+        req.method === "HEAD" &&
+        url.pathname === "/v1/vaults/default/objects"
+      ) {
+        if (key === "removed-next-walk.md") {
+          return {
+            status: 200,
+            headers: {
+              "Content-Length": String(removedBody.byteLength),
+              ETag: '"r1"',
+            },
+          };
+        }
+      }
+      if (
+        req.method === "GET" &&
+        url.pathname === "/v1/vaults/default/objects/content"
+      ) {
+        if (key === "growing.md") {
+          return {
+            status: 200,
+            arrayBuffer: currentGrowingBody.buffer.slice(
+              currentGrowingBody.byteOffset,
+              currentGrowingBody.byteOffset + currentGrowingBody.byteLength
+            ),
+          };
+        }
+        if (key === "removed-next-walk.md") {
+          return {
+            status: 200,
+            arrayBuffer: removedBody.buffer.slice(
+              removedBody.byteOffset,
+              removedBody.byteOffset + removedBody.byteLength
+            ),
+          };
+        }
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    await fs.walk();
+    // Simulate file growing on server after walk()
+    currentGrowingBody = new TextEncoder().encode("hello world!!!!");
+    recordedRequests.length = 0;
+
+    const grown = await fs.readFile("growing.md");
+    assert.deepEqual(new Uint8Array(grown), currentGrowingBody);
+    assert.deepEqual(
+      recordedRequests.map((r) => r.method),
+      ["GET"]
+    );
+
+    // Second walk() should clear removed-next-walk.md from walkSizeCache
+    await fs.walk();
+    recordedRequests.length = 0;
+    const removed = await fs.readFile("removed-next-walk.md");
+    assert.deepEqual(new Uint8Array(removed), removedBody);
+    assert.deepEqual(
+      recordedRequests.map((r) => r.method),
+      ["HEAD", "GET"]
+    );
+  });
 });

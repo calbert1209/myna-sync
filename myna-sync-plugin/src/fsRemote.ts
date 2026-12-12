@@ -236,6 +236,7 @@ export class FakeFsRemote extends FakeFs {
   private activeVaultId: string;
   private cachedUserId?: string;
   private cachedMaxFileMB?: number;
+  private walkSizeCache = new Map<string, number>();
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
 
@@ -451,6 +452,7 @@ export class FakeFsRemote extends FakeFs {
 
   private async _walk(partial: boolean): Promise<Entity[]> {
     this.synthFoldersCache = {};
+    this.walkSizeCache.clear();
     const encodedVault = encodeURIComponent(this.activeVaultId);
     const objects: ServerObjectEntity[] = [];
     let cursor = "";
@@ -493,6 +495,14 @@ export class FakeFsRemote extends FakeFs {
     for (const obj of objects) {
       const entity = fromServerObjectToEntity(obj);
       realEntities.add(entity.key!);
+      if (
+        entity.key &&
+        !entity.key.endsWith("/") &&
+        typeof obj.size === "number" &&
+        Number.isFinite(obj.size)
+      ) {
+        this.walkSizeCache.set(entity.key, obj.size);
+      }
       res.push(entity);
       this.updateSynthFoldersForKey(
         entity.key!,
@@ -766,8 +776,11 @@ export class FakeFsRemote extends FakeFs {
       throw new Error(`you should not call readFile on folder ${key}`);
     }
 
-    const head = await this.headObject(key);
-    const size = head.size;
+    const cachedSize = this.walkSizeCache.get(key);
+    const size =
+      cachedSize !== undefined && cachedSize <= LARGE_DOWNLOAD_THRESHOLD
+        ? cachedSize
+        : (await this.headObject(key)).size;
     if (size === 0) {
       return new ArrayBuffer(0);
     }
