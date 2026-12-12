@@ -1163,12 +1163,7 @@ const splitFourStepsOnEntityMappings = (
       allFilesCount += 1;
     }
 
-    if (
-      val.decision === "local_is_created_too_large_then_do_nothing" ||
-      val.decision === "remote_is_created_too_large_then_do_nothing" ||
-      val.decision === "remote_is_incompatible_then_do_nothing" ||
-      val.decision === "folder_to_skip"
-    ) {
+    if (val.decision !== undefined && NOOP_DECISIONS.has(val.decision)) {
       // pass
     } else if (
       val.decision === "equal" ||
@@ -1302,12 +1297,7 @@ const dispatchOperationToActualV3 = async (
       profileID,
       key
     );
-  } else if (
-    r.decision === "local_is_created_too_large_then_do_nothing" ||
-    r.decision === "remote_is_created_too_large_then_do_nothing" ||
-    r.decision === "remote_is_incompatible_then_do_nothing" ||
-    r.decision === "folder_to_skip"
-  ) {
+  } else if (r.decision !== undefined && NOOP_DECISIONS.has(r.decision)) {
     // !! no actual sync being kept happens,
     // so no sync record here
     // pass
@@ -1711,6 +1701,13 @@ export function computeEffectiveMaxUploadBytes(
   }
   return userLimit ?? serverLimit ?? -1;
 }
+
+const NOOP_DECISIONS = new Set<string>([
+  "local_is_created_too_large_then_do_nothing",
+  "remote_is_created_too_large_then_do_nothing",
+  "remote_is_incompatible_then_do_nothing",
+  "folder_to_skip",
+]);
 
 const UPLOAD_DECISIONS = new Set<string>([
   "local_is_created_then_push",

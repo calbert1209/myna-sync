@@ -1,23 +1,12 @@
 import { strict as assert } from "assert";
-import Module from "module";
 import { webcrypto } from "node:crypto";
 import type { Entity, MynaSyncPluginSettings } from "../src/baseTypes";
 import { DEFAULT_REMOTE_CONFIG } from "../src/baseTypes";
 import { FakeFs } from "../src/fsAll";
 import { FakeFsEncrypt } from "../src/fsEncrypt";
 import type { InternalDBs, LocalForage } from "../src/localdb";
-
-const obsidianStub = {
-  Platform: {
-    isWin: false,
-    isMacOS: false,
-    isIosApp: false,
-    isAndroidApp: false,
-    isMobile: false,
-    isDesktop: true,
-    isDesktopApp: true,
-  },
-};
+import type { PlatformFlags } from "../src/pathCompat";
+import { syncer } from "../src/sync";
 
 class InMemoryTable {
   private store = new Map<string, unknown>();
@@ -243,8 +232,6 @@ const makeSettings = (password = ""): MynaSyncPluginSettings => ({
 });
 
 describe("syncer cross-platform filename resilience", () => {
-  let origLoad: (request: string, parent: unknown, isMain: boolean) => unknown;
-  let syncer: typeof import("../src/sync").syncer;
   let prevCrypto: unknown;
   let origWindow: unknown;
 
@@ -263,26 +250,9 @@ describe("syncer cross-platform filename resilience", () => {
         format: () => new Date(ts).toISOString(),
       }),
     };
-
-    const mod = Module as unknown as {
-      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
-    };
-    origLoad = mod._load;
-    mod._load = function (request: string, parent: unknown, isMain: boolean) {
-      if (request === "obsidian") {
-        return obsidianStub;
-      }
-      return origLoad.call(this, request, parent, isMain);
-    };
-
-    ({ syncer } = require("../src/sync"));
   });
 
   after(() => {
-    const mod = Module as unknown as {
-      _load: (request: string, parent: unknown, isMain: boolean) => unknown;
-    };
-    mod._load = origLoad;
     if (prevCrypto === undefined) {
       delete (globalThis as { crypto?: unknown }).crypto;
     } else {
@@ -293,6 +263,42 @@ describe("syncer cross-platform filename resilience", () => {
     }
     (globalThis as Record<string, unknown>).window = origWindow;
   });
+
+  async function runSync(
+    fsLocal: InMemoryFs,
+    fsRemote: InMemoryFs,
+    fsEncrypt: FakeFsEncrypt,
+    db: InternalDBs,
+    settings: MynaSyncPluginSettings,
+    platform: PlatformFlags
+  ) {
+    const errors: Error[] = [];
+    const res = await syncer(
+      fsLocal,
+      fsRemote,
+      fsEncrypt,
+      undefined,
+      db,
+      "manual",
+      "profile-1",
+      "vault-1",
+      ".obsidian",
+      settings,
+      "0.1.0",
+      async () => {},
+      () => "too many modifications",
+      () => {},
+      undefined,
+      async (_s, err) => {
+        errors.push(err);
+      },
+      undefined,
+      undefined,
+      undefined,
+      platform
+    );
+    return { res, errors };
+  }
 
   it("skips Windows-illegal remote files without aborting and never deletes them on next sync", async () => {
     const fsLocal = new InMemoryFs("local");
