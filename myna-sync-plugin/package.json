@@ -31,6 +31,7 @@
     "@types/mocha": "^10.0.7",
     "@types/mustache": "^4.2.5",
     "@types/node": "^20.14.12",
+    "@types/qrcode": "^1.5.6",
     "@wdio/cli": "^10.1.0",
     "@wdio/local-runner": "^10.1.0",
     "@wdio/mocha-framework": "^10.1.0",
@@ -64,6 +65,7 @@
     "p-queue": "^8.0.1",
     "path-browserify": "^1.0.1",
     "process": "^0.11.10",
+    "qrcode": "^1.5.4",
     "rfc4648": "^1.5.3",
     "rimraf": "^6.0.1",
     "xregexp": "^5.1.1"

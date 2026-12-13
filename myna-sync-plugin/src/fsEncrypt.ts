@@ -2,6 +2,10 @@ import cloneDeep from "lodash/cloneDeep";
 import type { CipherMethodType, Entity } from "./baseTypes";
 import * as openssl from "./encryptOpenSSL";
 import { FakeFs } from "./fsAll";
+import {
+  DEFAULT_FILE_NAME_FOR_METADATAONREMOTE,
+  DEFAULT_FILE_NAME_FOR_METADATAONREMOTE2,
+} from "./metadataOnRemote";
 import { isSpecialFolderNameToSkip, isVaildText } from "./misc";
 
 /**
@@ -179,7 +183,11 @@ export class FakeFsEncrypt extends FakeFs {
       return res;
     } else {
       for (const innerEntity of innerWalkResult) {
-        if (isSpecialFolderNameToSkip(innerEntity.keyRaw, [])) {
+        if (
+          isSpecialFolderNameToSkip(innerEntity.keyRaw, []) ||
+          innerEntity.keyRaw === DEFAULT_FILE_NAME_FOR_METADATAONREMOTE ||
+          innerEntity.keyRaw === DEFAULT_FILE_NAME_FOR_METADATAONREMOTE2
+        ) {
           continue;
         }
 

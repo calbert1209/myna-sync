@@ -4,6 +4,7 @@ import cloneDeep from "lodash/cloneDeep";
 import { FileText, RefreshCcw, RotateCcw, createElement } from "lucide";
 import {
   FileSystemAdapter,
+  Menu,
   Notice,
   Platform,
   Plugin,
@@ -21,12 +22,19 @@ import {
   sanitizeSettingsForSave,
 } from "./configPersist";
 import { translateCryptoError } from "./cryptoErrors";
-import { exportVaultSyncPlansToFiles } from "./debugMode";
+import { exportSingleSyncPlanToFile } from "./debugMode";
+import {
+  SETUP_PROTOCOL_ACTION,
+  applyDeviceSetupSecretsAndSettings,
+  parseSetupDeepLinkParams,
+} from "./deviceOnboarding";
 import { FakeFsEncrypt } from "./fsEncrypt";
 import { getClient } from "./fsGetter";
 import { FakeFsLocal } from "./fsLocal";
+import { FakeFsRemote } from "./fsRemote";
 import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
+import { ConfirmDeviceSetupModal } from "./linkDeviceModal";
 import {
   type InternalDBs,
   clearAllLoggerOutputRecords,
@@ -39,6 +47,10 @@ import {
   upsertPluginVersionByVault,
 } from "./localdb";
 import { changeMobileStatusBar } from "./misc";
+import {
+  type NetworkConnectionLike,
+  shouldSkipSyncForPauseOrMetered,
+} from "./networkGuard";
 import { DEFAULT_PROFILER_CONFIG, Profiler } from "./profiler";
 import {
   MynaSyncSettingTab,
@@ -46,6 +58,12 @@ import {
   SyncCryptoErrorModal,
 } from "./settings";
 import { ProtectModifyAbortError, syncer } from "./sync";
+import {
+  buildSyncActivityEntry,
+  recordSyncActivityEntry,
+} from "./syncActivity";
+import { SyncActivityModal } from "./syncActivityModal";
+import { SyncPreviewModal } from "./syncPreviewModal";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   remote: DEFAULT_REMOTE_CONFIG,
@@ -63,6 +81,9 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   skipSizeLargerThan: -1,
   ignorePaths: [],
   onlyAllowPaths: [],
+  pathFilterSyntax: "glob",
+  syncPaused: false,
+  pauseOnMeteredNetwork: false,
   enableStatusBarInfo: true,
   deleteToWhere: "system",
   conflictAction: "keep_both",
@@ -142,6 +163,31 @@ export class MynaSyncPlugin extends Plugin {
     triggerSource: SyncTriggerSourceType = "manual",
     options?: { bypassModifyProtection?: boolean }
   ) {
+    const conn =
+      typeof navigator !== "undefined"
+        ? (navigator as unknown as { connection?: NetworkConnectionLike })
+            .connection
+        : undefined;
+    const skipDecision = shouldSkipSyncForPauseOrMetered(
+      triggerSource,
+      this.settings.syncPaused === true,
+      this.settings.pauseOnMeteredNetwork === true,
+      conn
+    );
+    if (skipDecision.skip) {
+      if (skipDecision.reason === "paused") {
+        this.updatePausedIndicators();
+      } else if (skipDecision.reason === "metered") {
+        const msg = `Auto-sync skipped on metered/cellular network${
+          skipDecision.detail ? ` (${skipDecision.detail})` : ""
+        }`;
+        if (this.statusBarElement !== undefined) {
+          this.statusBarElement.setAttribute("aria-label", msg);
+        }
+      }
+      return;
+    }
+
     let profiler: Profiler | undefined = undefined;
     if (this.settings.profiler?.enable ?? false) {
       profiler = new Profiler(
@@ -336,7 +382,10 @@ export class MynaSyncPlugin extends Plugin {
         // last step
         if (this.syncRibbon !== undefined) {
           setIcon(this.syncRibbon, iconNameSyncWait);
-          const originLabel = `${this.manifest.name}`;
+          const originLabel =
+            this.settings.syncPaused === true
+              ? "Sync paused"
+              : `${this.manifest.name}`;
           this.syncRibbon.setAttribute("aria-label", originLabel);
         }
       }
@@ -350,11 +399,14 @@ export class MynaSyncPlugin extends Plugin {
       if (step === 1) {
         // change status to "syncing..." on statusbar
         this.updateLastSyncMsg(s, "syncing", -1, -1);
+      } else if (s === "dry" && step === 8) {
+        // Dry run must not mutate lastSuccessSyncMillis or lastFailedSyncMillis in localdb.
+        this.updateLastSyncMsg(s, "not_syncing", null, null);
       } else if (step === 8 && everythingOk) {
         const ts = Date.now();
         await upsertLastSuccessSyncTimeByVault(this.db, this.vaultRandomID, ts);
         this.updateLastSyncMsg(s, "not_syncing", ts, null); // hack: 'not_syncing'
-      } else if (!everythingOk) {
+      } else if (s !== "dry" && !everythingOk) {
         const ts = Date.now();
         await upsertLastFailedSyncTimeByVault(this.db, this.vaultRandomID, ts);
         this.updateLastSyncMsg(s, "not_syncing", null, ts);
@@ -400,6 +452,7 @@ export class MynaSyncPlugin extends Plugin {
     }
 
     const configSaver = async () => await this.saveSettings();
+    const syncStartedAt = Date.now();
 
     const syncRes = await syncer(
       fsLocal,
@@ -471,6 +524,47 @@ export class MynaSyncPlugin extends Plugin {
 
     fsEncrypt.closeResources();
     (profiler as Profiler | undefined)?.clear();
+
+    if (triggerSource !== "dry") {
+      const durationMs = Date.now() - syncStartedAt;
+      const status = syncRes.everythingOk
+        ? "success"
+        : syncRes.syncError instanceof ProtectModifyAbortError
+          ? "aborted"
+          : "failed";
+      const entry = buildSyncActivityEntry({
+        id: `${syncStartedAt}-${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: Date.now(),
+        triggerSource,
+        status,
+        durationMs,
+        syncPlan: syncRes.syncPlan,
+        conflictCopyCount: syncRes.conflictCopyCount,
+        errorMessage: syncRes.syncError?.message,
+        knownSecrets: [
+          resolvedSettings.remote.authToken ?? "",
+          resolvedSettings.password ?? "",
+        ],
+      });
+      await recordSyncActivityEntry(this.db, this.vaultRandomID, entry);
+    }
+
+    if (
+      triggerSource === "dry" &&
+      syncRes.everythingOk &&
+      syncRes.syncPlan !== undefined
+    ) {
+      const computedPlan = syncRes.syncPlan;
+      new SyncPreviewModal(this.app, computedPlan, {
+        onSyncNow: () => {
+          void this.syncRun("manual");
+        },
+        onExportJson: async () => {
+          await exportSingleSyncPlanToFile(this.app.vault, computedPlan);
+          new Notice(t("settings_syncplans_notice"));
+        },
+      }).open();
+    }
   }
 
   async onload() {
@@ -540,6 +634,7 @@ export class MynaSyncPlugin extends Plugin {
 
     // Create Status Bar Item
     this.setStatusBarVisible(this.settings.enableStatusBarInfo === true);
+    this.updatePausedIndicators();
 
     this.addCommand({
       id: "start-sync",
@@ -560,67 +655,25 @@ export class MynaSyncPlugin extends Plugin {
     });
 
     this.addCommand({
-      id: "export-sync-plans-1-only-change",
-      name: t("command_exportsyncplans_1_only_change"),
+      id: "view-sync-activity-log",
+      name: "View sync activity log",
       icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          1,
-          true
-        );
-        new Notice(t("settings_syncplans_notice"));
+      callback: () => {
+        this.openSyncActivityModal();
       },
     });
 
     this.addCommand({
-      id: "export-sync-plans-1",
-      name: t("command_exportsyncplans_1"),
-      icon: iconNameLogs,
+      id: "toggle-pause-auto-sync",
+      name: "Pause / Resume auto-sync",
+      icon: iconNameSyncWait,
       callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          1,
-          false
-        );
-        new Notice(t("settings_syncplans_notice"));
+        await this.toggleSyncPaused();
       },
     });
 
-    this.addCommand({
-      id: "export-sync-plans-5",
-      name: t("command_exportsyncplans_5"),
-      icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          5,
-          false
-        );
-        new Notice(t("settings_syncplans_notice"));
-      },
-    });
-
-    this.addCommand({
-      id: "export-sync-plans-all",
-      name: t("command_exportsyncplans_all"),
-      icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          -1,
-          false
-        );
-        new Notice(t("settings_syncplans_notice"));
-      },
+    this.registerObsidianProtocolHandler(SETUP_PROTOCOL_ACTION, (params) => {
+      this.handleSetupProtocol(params);
     });
 
     this.addSettingTab(new MynaSyncSettingTab(this.app, this));
@@ -648,11 +701,18 @@ export class MynaSyncPlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign(
-      {},
-      cloneDeep(DEFAULT_SETTINGS),
-      await this.loadData()
-    );
+    const rawData = (await this.loadData()) as Record<string, unknown> | null;
+    this.settings = Object.assign({}, cloneDeep(DEFAULT_SETTINGS), rawData);
+
+    if (rawData?.pathFilterSyntax === undefined) {
+      const hasLegacyIgnore =
+        Array.isArray(rawData?.ignorePaths) && rawData.ignorePaths.length > 0;
+      const hasLegacyAllow =
+        Array.isArray(rawData?.onlyAllowPaths) &&
+        rawData.onlyAllowPaths.length > 0;
+      this.settings.pathFilterSyntax =
+        hasLegacyIgnore || hasLegacyAllow ? "regex" : "glob";
+    }
 
     this.settings.serviceType = "myna";
     delete (this.settings as unknown as Record<string, unknown>).s3;
@@ -713,6 +773,12 @@ export class MynaSyncPlugin extends Plugin {
       this.settings.encryptionMethod = "openssl-base64";
     }
 
+    if (this.settings.syncPaused === undefined) {
+      this.settings.syncPaused = false;
+    }
+    if (this.settings.pauseOnMeteredNetwork === undefined) {
+      this.settings.pauseOnMeteredNetwork = false;
+    }
     if (this.settings.profiler === undefined) {
       this.settings.profiler = cloneDeep(DEFAULT_PROFILER_CONFIG);
     }
@@ -909,6 +975,38 @@ export class MynaSyncPlugin extends Plugin {
       statusBarItem.addEventListener("click", () => {
         void this.syncRun("manual");
       });
+      statusBarItem.addEventListener("contextmenu", (evt) => {
+        const menu = new Menu();
+        menu.addItem((item) =>
+          item
+            .setTitle("Sync Now")
+            .setIcon(iconNameSyncWait)
+            .onClick(() => {
+              void this.syncRun("manual");
+            })
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("View Activity Log")
+            .setIcon(iconNameLogs)
+            .onClick(() => {
+              this.openSyncActivityModal();
+            })
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle(
+              this.settings.syncPaused === true
+                ? "Resume Auto-Sync"
+                : "Pause Auto-Sync"
+            )
+            .setIcon(iconNameSyncWait)
+            .onClick(() => {
+              void this.toggleSyncPaused();
+            })
+        );
+        menu.showAtMouseEvent(evt);
+      });
       const span = statusBarItem.createEl("span");
       span.setAttribute("data-tooltip-position", "top");
       this.statusBarItem = statusBarItem;
@@ -1048,8 +1146,58 @@ export class MynaSyncPlugin extends Plugin {
       // TODO: no idea what happened.
     }
 
+    if (syncStatus !== "syncing" && this.settings.syncPaused === true) {
+      lastSyncMsg = "Sync paused";
+      lastSyncLabelMsg =
+        "Sync paused (auto-sync disabled; click to sync manually)";
+    }
+
     this.statusBarElement.setText(lastSyncMsg);
     this.statusBarElement.setAttribute("aria-label", lastSyncLabelMsg);
+  }
+
+  updatePausedIndicators() {
+    const isPaused = this.settings?.syncPaused === true;
+    if (this.syncRibbon !== undefined) {
+      this.syncRibbon.setAttribute(
+        "aria-label",
+        isPaused ? "Sync paused" : `${this.manifest.name}`
+      );
+    }
+    if (this.statusBarElement !== undefined && !this.isSyncing) {
+      if (isPaused) {
+        this.statusBarElement.setText("Sync paused");
+        this.statusBarElement.setAttribute(
+          "aria-label",
+          "Sync paused (auto-sync disabled; click to sync manually)"
+        );
+      } else if (this.db) {
+        void Promise.all([
+          getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
+          getLastFailedSyncTimeByVault(this.db, this.vaultRandomID),
+        ]).then(([lastSuccess, lastFailed]) => {
+          if (!this.isSyncing) {
+            this.updateLastSyncMsg(
+              undefined,
+              "not_syncing",
+              lastSuccess,
+              lastFailed
+            );
+          }
+        });
+      }
+    }
+  }
+
+  async toggleSyncPaused() {
+    this.settings.syncPaused = !(this.settings.syncPaused === true);
+    await this.saveSettings();
+    this.updatePausedIndicators();
+    new Notice(
+      this.settings.syncPaused
+        ? "Auto-sync paused. Manual sync remains available."
+        : "Auto-sync resumed."
+    );
   }
 
   /**
@@ -1083,6 +1231,62 @@ export class MynaSyncPlugin extends Plugin {
     } catch (error) {
       // just skip
     }
+  }
+
+  handleSetupProtocol(params: Record<string, string | undefined>) {
+    const parsed = parseSetupDeepLinkParams(params);
+    if (!parsed.valid) {
+      new Notice(`Invalid Myna-Sync setup link: ${parsed.error}`, 8000);
+      return;
+    }
+    const payload = parsed.payload;
+    new ConfirmDeviceSetupModal(this.app, payload, async () => {
+      await applyDeviceSetupSecretsAndSettings(
+        this.app.secretStorage,
+        this.settings,
+        payload
+      );
+      await this.saveSettings();
+
+      const resolved = resolveRuntimeSecrets(
+        this.app.secretStorage,
+        this.settings
+      );
+      const client = new FakeFsRemote(resolved.remote);
+      const ok = await client.checkConnect();
+      if (ok) {
+        new Notice(
+          `Connected to Myna-Sync vault "${payload.vaultId}" (${payload.endpointUrl}).`
+        );
+      } else {
+        new Notice(
+          "Saved Myna-Sync setup, but connectivity check failed. Please verify server status.",
+          8000
+        );
+      }
+    }).open();
+  }
+
+  openSyncActivityModal() {
+    new SyncActivityModal(this.app, this.db, this.vaultRandomID, {
+      onSyncNow: async () => {
+        await this.syncRun("manual");
+      },
+      getKnownSecrets: async () => {
+        try {
+          const resolved = resolveRuntimeSecrets(
+            this.app.secretStorage,
+            this.settings
+          );
+          return [
+            resolved.remote.authToken ?? "",
+            resolved.password ?? "",
+          ].filter(Boolean);
+        } catch {
+          return [];
+        }
+      },
+    }).open();
   }
 
   enableAutoClearOutputToDBHistIfSet() {

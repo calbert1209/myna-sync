@@ -32,6 +32,8 @@ export type SyncDirectionType =
   | "incremental_pull_and_delete_only"
   | "incremental_push_and_delete_only";
 
+export type PathFilterSyntaxType = "glob" | "regex";
+
 export type CipherMethodType = "openssl-base64" | "unknown";
 
 export interface ProfilerConfig {
@@ -62,6 +64,9 @@ export interface MynaSyncPluginSettings {
   skipSizeLargerThan?: number;
   ignorePaths?: string[];
   onlyAllowPaths?: string[];
+  pathFilterSyntax?: PathFilterSyntaxType;
+  syncPaused?: boolean;
+  pauseOnMeteredNetwork?: boolean;
   enableStatusBarInfo?: boolean;
   deleteToWhere?: "system" | "obsidian";
   conflictAction?: ConflictActionType;

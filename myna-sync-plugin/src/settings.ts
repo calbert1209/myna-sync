@@ -14,21 +14,27 @@ import {
   type ConflictActionType,
   DEFAULT_REMOTE_CONFIG,
   type MynaSyncPluginSettings,
+  type PathFilterSyntaxType,
   type RemoteConfig,
   type SyncDirectionType,
   type SyncTriggerSourceType,
 } from "./baseTypes";
 import { resolveRuntimeSecrets } from "./configPersist";
 import type { TranslatedCryptoError } from "./cryptoErrors";
+import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { getClient } from "./fsGetter";
 import { FakeFsRemote, MEBIBYTE, classifyConnectionError } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
+import { LinkDeviceModal } from "./linkDeviceModal";
 import {
   type InternalDBs,
   clearAllPrevSyncRecordByVault,
   destroyDBs,
 } from "./localdb";
 import { changeMobileStatusBar, stringToFragment } from "./misc";
+import { isNetworkInformationSupported } from "./networkGuard";
+import { validatePathPatterns } from "./pathFilter";
+import { checkIsSkipItemOrNotByName } from "./sync";
 
 export interface MynaSyncPluginLike extends Plugin {
   settings: MynaSyncPluginSettings;
@@ -38,6 +44,7 @@ export interface MynaSyncPluginLike extends Plugin {
   autoRunIntervalID?: number;
   appContainerObserver?: MutationObserver;
   serverMaxFileMB?: number;
+  isSyncing?: boolean;
   saveSettings(): Promise<void>;
   syncRun(
     triggerSource?: SyncTriggerSourceType,
@@ -455,9 +462,15 @@ export class ProtectModifyAbortModal extends Modal {
         button.setCta();
         button.onClick(() => {
           this.close();
-          void this.plugin.syncRun("manual", {
-            bypassModifyProtection: true,
-          });
+          void (async () => {
+            const deadline = Date.now() + 3000;
+            while (this.plugin.isSyncing && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            await this.plugin.syncRun("manual", {
+              bypassModifyProtection: true,
+            });
+          })();
         });
       });
   }
@@ -829,6 +842,45 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(remoteDiv)
+      .setName("Link another device")
+      .setDesc(
+        "Generate a QR code and setup link to configure Myna-Sync on mobile or another desktop."
+      )
+      .addButton((button) => {
+        button.setButtonText("Link Another Device");
+        button.onClick(() => {
+          let resolved: MynaSyncPluginSettings;
+          try {
+            resolved = resolveRuntimeSecrets(
+              this.app.secretStorage,
+              this.plugin.settings
+            );
+          } catch (err) {
+            new Notice(
+              `Unable to resolve stored credentials: ${err instanceof Error ? err.message : String(err)}`,
+              8000
+            );
+            return;
+          }
+          const endpointUrl = resolved.remote.endpointUrl?.trim() ?? "";
+          const authToken = resolved.remote.authToken?.trim() ?? "";
+          const vaultId = resolved.remote.vaultId?.trim() || "default";
+          if (!endpointUrl || !authToken) {
+            new Notice(
+              "Please configure your server URL and access token before linking another device."
+            );
+            return;
+          }
+          new LinkDeviceModal(this.app, {
+            endpointUrl,
+            vaultId,
+            authToken,
+            password: resolved.password || undefined,
+          }).open();
+        });
+      });
+
+    new Setting(remoteDiv)
       .setName(t("settings_checkonnectivity"))
       .setDesc(t("settings_checkonnectivity_desc"))
       .addButton((button) => {
@@ -981,6 +1033,24 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           });
       });
 
+    const meteredBaseDesc =
+      "Skip automatic background syncs when on a cellular connection or when Data Saver is enabled.";
+    const meteredPlatformNote = isNetworkInformationSupported()
+      ? ""
+      : " (Note: this platform does not report network type via navigator.connection; auto-sync will not be blocked.)";
+
+    new Setting(basicDiv)
+      .setName("Pause auto-sync on metered/cellular networks")
+      .setDesc(meteredBaseDesc + meteredPlatformNote)
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.pauseOnMeteredNetwork === true)
+          .onChange(async (val) => {
+            this.plugin.settings.pauseOnMeteredNetwork = val;
+            await this.plugin.saveSettings();
+          })
+      );
+
     // custom status bar items is not supported on mobile
     if (!Platform.isMobileApp) {
       new Setting(basicDiv)
@@ -1037,6 +1107,85 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           });
       });
 
+    const getActiveSyntax = (): PathFilterSyntaxType =>
+      this.plugin.settings.pathFilterSyntax ?? "glob";
+
+    let syntaxDropdown: DropdownComponent | undefined;
+    const syntaxSetting = new Setting(advDiv)
+      .setName("Pattern syntax")
+      .setDesc(
+        "Glob (recommended) supports .gitignore-style patterns (*, **, ?, trailing /, # comments, or re:<regex>). Regex (legacy) uses XRegExp anchored at the start."
+      )
+      .addDropdown((dropdown) => {
+        syntaxDropdown = dropdown;
+        dropdown.addOption("glob", "Glob (recommended)");
+        dropdown.addOption("regex", "Regex (legacy)");
+        dropdown.setValue(getActiveSyntax());
+        dropdown.onChange(async (val) => {
+          this.plugin.settings.pathFilterSyntax = val as PathFilterSyntaxType;
+          await this.plugin.saveSettings();
+          refreshSyntaxHint();
+          refreshValidation();
+        });
+      });
+
+    const syntaxHintEl = advDiv.createEl("div", {
+      cls: "myna-sync-legacy-syntax-hint",
+    });
+    const refreshSyntaxHint = () => {
+      syntaxHintEl.empty();
+      if (getActiveSyntax() === "regex") {
+        syntaxHintEl.style.display = "flex";
+        syntaxHintEl.createEl("span", {
+          text: "Legacy regex mode is active to preserve existing rules. ",
+        });
+        const migrateBtn = syntaxHintEl.createEl("button", {
+          text: "Switch to Glob",
+        });
+        migrateBtn.addEventListener("click", async () => {
+          this.plugin.settings.pathFilterSyntax = "glob";
+          await this.plugin.saveSettings();
+          syntaxDropdown?.setValue("glob");
+          refreshSyntaxHint();
+          refreshValidation();
+        });
+      } else {
+        syntaxHintEl.style.display = "none";
+      }
+    };
+    void syntaxSetting;
+
+    let ignoreValidationEl: HTMLElement | undefined = undefined;
+    let allowValidationEl: HTMLElement | undefined = undefined;
+    const renderValidationFor = (
+      el: HTMLElement | undefined,
+      patterns: readonly string[]
+    ) => {
+      if (!el) return;
+      el.empty();
+      const errs = validatePathPatterns(patterns, getActiveSyntax());
+      if (errs.length === 0) {
+        el.classList.remove("is-error");
+        return;
+      }
+      el.classList.add("is-error");
+      for (const err of errs.slice(0, 5)) {
+        el.createEl("div", {
+          text: `Line ${err.line} (${err.pattern}): ${err.error}`,
+        });
+      }
+    };
+    const refreshValidation = () => {
+      renderValidationFor(
+        ignoreValidationEl,
+        this.plugin.settings.ignorePaths ?? []
+      );
+      renderValidationFor(
+        allowValidationEl,
+        this.plugin.settings.onlyAllowPaths ?? []
+      );
+    };
+
     new Setting(advDiv)
       .setName(t("settings_ignorepaths"))
       .setDesc(t("settings_ignorepaths_desc"))
@@ -1050,12 +1199,16 @@ export class MynaSyncSettingTab extends PluginSettingTab {
               .split("\n")
               .filter((x) => x.trim() !== "");
             await this.plugin.saveSettings();
+            refreshValidation();
           });
         textArea.inputEl.rows = 10;
         textArea.inputEl.cols = 30;
 
         textArea.inputEl.addClass("ignorepaths-textarea");
       });
+    ignoreValidationEl = advDiv.createEl("div", {
+      cls: "myna-sync-pattern-validation",
+    });
 
     new Setting(advDiv)
       .setName(t("settings_onlyallowpaths"))
@@ -1070,12 +1223,85 @@ export class MynaSyncSettingTab extends PluginSettingTab {
               .split("\n")
               .filter((x) => x.trim() !== "");
             await this.plugin.saveSettings();
+            refreshValidation();
           });
         textArea.inputEl.rows = 10;
         textArea.inputEl.cols = 30;
 
         textArea.inputEl.addClass("onlyallowpaths-textarea");
       });
+    allowValidationEl = advDiv.createEl("div", {
+      cls: "myna-sync-pattern-validation",
+    });
+
+    const previewContainerEl = advDiv.createEl("div", {
+      cls: "myna-sync-pattern-preview",
+    });
+    new Setting(advDiv)
+      .setName("Test against vault")
+      .setDesc(
+        "Preview which current vault files are excluded (ignored) vs. kept by your filter rules."
+      )
+      .addButton((button) => {
+        button.setButtonText("Test against vault");
+        button.onClick(() => {
+          previewContainerEl.empty();
+          const files = this.app.vault
+            .getFiles()
+            .map((f) => f.path)
+            .sort();
+          const matchedIgnored: string[] = [];
+          const kept: string[] = [];
+          const syntax = getActiveSyntax();
+          const ignoreList = this.plugin.settings.ignorePaths ?? [];
+          const allowList = this.plugin.settings.onlyAllowPaths ?? [];
+          const syncUnderscore =
+            this.plugin.settings.syncUnderscoreItems ?? false;
+          const configDir = this.app.vault.configDir;
+
+          for (const filePath of files) {
+            const res = checkIsSkipItemOrNotByName(
+              filePath,
+              syncUnderscore,
+              configDir,
+              ignoreList,
+              allowList,
+              syntax
+            );
+            if (res.finalIsIgnored) {
+              matchedIgnored.push(filePath);
+            } else {
+              kept.push(filePath);
+            }
+          }
+
+          previewContainerEl.createEl("div", {
+            cls: "myna-sync-pattern-preview-summary",
+            text: `Matched (excluded): ${matchedIgnored.length} | Kept (synced): ${kept.length}`,
+          });
+
+          const matchedDiv = previewContainerEl.createEl("div", {
+            cls: "myna-sync-pattern-preview-group",
+          });
+          matchedDiv.createEl("strong", { text: "Matched / Excluded:" });
+          const matchedUl = matchedDiv.createEl("ul");
+          for (const p of matchedIgnored.slice(0, 20)) {
+            matchedUl.createEl("li", { text: p });
+          }
+
+          const keptDiv = previewContainerEl.createEl("div", {
+            cls: "myna-sync-pattern-preview-group",
+          });
+          keptDiv.createEl("strong", { text: "Kept / Synced:" });
+          const keptUl = keptDiv.createEl("ul");
+          for (const p of kept.slice(0, 20)) {
+            keptUl.createEl("li", { text: p });
+          }
+        });
+      });
+
+    refreshSyntaxHint();
+    refreshValidation();
 
     new Setting(advDiv)
       .setName(t("settings_concurrency"))
@@ -1325,6 +1551,25 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             this.plugin.vaultRandomID
           );
           new Notice(t("settings_delprevsync_notice"));
+        });
+      });
+
+    new Setting(debugDiv)
+      .setName("Export sync plans (latest 1)")
+      .setDesc(
+        "Export the most recent sync plan changes to a Markdown file in the debug folder."
+      )
+      .addButton((button) => {
+        button.setButtonText("Export");
+        button.onClick(async () => {
+          await exportVaultSyncPlansToFiles(
+            this.plugin.db,
+            this.app.vault,
+            this.plugin.vaultRandomID,
+            1,
+            true
+          );
+          new Notice(t("settings_syncplans_notice"));
         });
       });
 
