@@ -21,14 +21,12 @@ import {
 import { resolveRuntimeSecrets } from "./configPersist";
 import type { TranslatedCryptoError } from "./cryptoErrors";
 import { getClient } from "./fsGetter";
-import { FakeFsRemote, MEBIBYTE } from "./fsRemote";
+import { FakeFsRemote, MEBIBYTE, classifyConnectionError } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
 import {
   type InternalDBs,
   clearAllPrevSyncRecordByVault,
   destroyDBs,
-  upsertLastFailedSyncTimeByVault,
-  upsertLastSuccessSyncTimeByVault,
 } from "./localdb";
 import { changeMobileStatusBar, stringToFragment } from "./misc";
 
@@ -41,8 +39,12 @@ export interface MynaSyncPluginLike extends Plugin {
   appContainerObserver?: MutationObserver;
   serverMaxFileMB?: number;
   saveSettings(): Promise<void>;
-  syncRun(triggerSource?: SyncTriggerSourceType): Promise<void>;
+  syncRun(
+    triggerSource?: SyncTriggerSourceType,
+    options?: { bypassModifyProtection?: boolean }
+  ): Promise<void>;
   rescheduleAutoSync(intervalMs: number): void;
+  setStatusBarVisible?(visible: boolean): void;
   updateLastSyncMsg(
     s: SyncTriggerSourceType | undefined,
     syncStatus: "not_syncing" | "syncing",
@@ -400,6 +402,71 @@ export class ChangePasswordModal extends Modal {
   }
 }
 
+export class ProtectModifyAbortModal extends Modal {
+  readonly plugin: MynaSyncPluginLike;
+  readonly realModifyDeleteCount: number;
+  readonly allFilesCount: number;
+  readonly percentText: string;
+  readonly thresholdPercent: number;
+
+  constructor(
+    app: App,
+    plugin: MynaSyncPluginLike,
+    details: {
+      realModifyDeleteCount: number;
+      allFilesCount: number;
+      percentText: string;
+      protectModifyPercentage: number;
+    }
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.realModifyDeleteCount = details.realModifyDeleteCount;
+    this.allFilesCount = details.allFilesCount;
+    this.percentText = details.percentText;
+    this.thresholdPercent = details.protectModifyPercentage;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+
+    contentEl.createEl("h2", {
+      text: "Bulk Modification Protection Triggered",
+    });
+
+    contentEl.createEl("p", {
+      text: `${this.realModifyDeleteCount} / ${this.allFilesCount} files (${this.percentText}%) would be modified or deleted, exceeding your configured ${this.thresholdPercent}% safety threshold.`,
+    });
+
+    contentEl.createEl("p", {
+      text: "You can cancel to inspect your vault, or allow this sync once without changing your saved protection threshold.",
+    });
+
+    new Setting(contentEl)
+      .addButton((button) => {
+        button.setButtonText("Cancel");
+        button.onClick(() => {
+          this.close();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText("Allow Once & Sync Now");
+        button.setCta();
+        button.onClick(() => {
+          this.close();
+          void this.plugin.syncRun("manual", {
+            bypassModifyProtection: true,
+          });
+        });
+      });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
 export class SyncCryptoErrorModal extends Modal {
   readonly plugin: MynaSyncPluginLike;
   readonly translated: TranslatedCryptoError;
@@ -471,6 +538,8 @@ export class SyncCryptoErrorModal extends Modal {
 
 export class MynaSyncSettingTab extends PluginSettingTab {
   readonly plugin: MynaSyncPluginLike;
+  private displayGeneration = 0;
+  private autoFetchTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(app: App, plugin: MynaSyncPluginLike) {
     super(app, plugin);
@@ -482,6 +551,15 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     containerEl.style.setProperty("overflow-wrap", "break-word");
 
     containerEl.empty();
+
+    const renderGeneration = ++this.displayGeneration;
+    if (this.autoFetchTimer !== undefined) {
+      clearTimeout(this.autoFetchTimer);
+      this.autoFetchTimer = undefined;
+    }
+    const isStaleRender = (): boolean =>
+      renderGeneration !== this.displayGeneration ||
+      containerEl.children.length === 0;
 
     const t = (x: TransItemType, vars?: Record<string, string>) => {
       return this.plugin.i18n.t(x, vars);
@@ -507,43 +585,43 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       text: t("settings_remote_desc"),
     });
 
-    new Setting(remoteDiv)
-      .setName(t("settings_remote_endpoint"))
-      .setDesc(t("settings_remote_endpoint_desc"))
-      .addText((text) =>
-        text
-          .setPlaceholder("https://sync.example.com")
-          .setValue(remote.endpointUrl ?? "")
-          .onChange(async (value) => {
-            ensureRemoteConfig(this.plugin.settings).endpointUrl = value.trim();
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(remoteDiv)
-      .setName(t("settings_remote_token"))
-      .setDesc(t("settings_remote_token_desc"))
-      .addComponent((el) =>
-        new SecretComponent(this.app, el)
-          .setValue(remote.authTokenSecretId ?? "")
-          .onChange(async (value) => {
-            ensureRemoteConfig(this.plugin.settings).authTokenSecretId =
-              value?.trim() ?? "";
-            await this.plugin.saveSettings();
-          })
-      );
+    const connectionStatusEl = remoteDiv.createEl("div", {
+      cls: "myna-sync-connection-status",
+    });
+    const setConnectionStatus = (
+      state: "idle" | "pending" | "connected" | "error",
+      text: string
+    ) => {
+      if (isStaleRender()) {
+        return;
+      }
+      const extraClass =
+        state === "connected"
+          ? " is-connected"
+          : state === "error"
+            ? " is-error"
+            : "";
+      connectionStatusEl.className = `myna-sync-connection-status${extraClass}`;
+      connectionStatusEl.setText(text);
+    };
 
     let vaultDropdown: DropdownComponent | undefined;
     let knownVaultIds: string[] = [];
     const currentVaultId = remote.vaultId?.trim() || "default";
 
     const refreshVaults = async (preferredVaultId?: string) => {
+      if (isStaleRender()) {
+        return;
+      }
       const resolved = resolveRuntimeSecrets(
         this.app.secretStorage,
         this.plugin.settings
       );
       const client = new FakeFsRemote(ensureRemoteConfig(resolved));
       const vaults = await client.listVaults();
+      if (isStaleRender()) {
+        return;
+      }
       knownVaultIds = vaults.map((v) => v.id);
 
       const targetRemote = ensureRemoteConfig(this.plugin.settings);
@@ -570,6 +648,146 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
       }
     };
+
+    const fetchProfileAndVaults = async (
+      preferredVaultId?: string,
+      options?: { showErrorNotice?: boolean }
+    ): Promise<boolean> => {
+      if (isStaleRender()) {
+        return false;
+      }
+      const currentRemote = ensureRemoteConfig(this.plugin.settings);
+      const endpoint = currentRemote.endpointUrl?.trim() ?? "";
+      const tokenSecretId = currentRemote.authTokenSecretId?.trim() ?? "";
+      const inlineToken = currentRemote.authToken?.trim() ?? "";
+
+      if (!endpoint || (!tokenSecretId && !inlineToken)) {
+        setConnectionStatus(
+          "idle",
+          "Not connected — enter an endpoint URL and access token."
+        );
+        return false;
+      }
+
+      if (tokenSecretId && !inlineToken) {
+        const storedSecret = this.app.secretStorage?.getSecret(tokenSecretId);
+        if (!storedSecret || !storedSecret.trim()) {
+          setConnectionStatus(
+            "error",
+            "Token missing or not configured — select or create a valid access token."
+          );
+          return false;
+        }
+      }
+
+      setConnectionStatus("pending", "Checking connection…");
+
+      try {
+        const resolved = resolveRuntimeSecrets(
+          this.app.secretStorage,
+          this.plugin.settings
+        );
+        const client = new FakeFsRemote(ensureRemoteConfig(resolved));
+        const profile = await client.getProfileAndVaults();
+        if (isStaleRender()) {
+          return false;
+        }
+
+        knownVaultIds = profile.vaults.map((v) => v.id);
+        const targetRemote = ensureRemoteConfig(this.plugin.settings);
+        const existing = targetRemote.vaultId?.trim() ?? "";
+        let selected = preferredVaultId?.trim() || existing;
+        let autoSelected = false;
+
+        if (!selected) {
+          if (knownVaultIds.length > 0) {
+            selected = knownVaultIds.includes("default")
+              ? "default"
+              : knownVaultIds[0];
+            targetRemote.vaultId = selected;
+            autoSelected = true;
+          } else {
+            selected = "default";
+          }
+        }
+
+        if (vaultDropdown) {
+          setVaultDropdownOptions(vaultDropdown, knownVaultIds, selected);
+        }
+        if (autoSelected) {
+          await this.plugin.saveSettings();
+        }
+        if (isStaleRender()) {
+          return false;
+        }
+
+        if (profile.maxFileMB !== undefined) {
+          this.plugin.serverMaxFileMB = profile.maxFileMB;
+          skipLargeFilesSetting?.setDesc(formatSkipLargeFilesDesc());
+        }
+
+        const maxFileLabel =
+          profile.maxFileMB !== undefined
+            ? profile.maxFileMB > 0
+              ? `${profile.maxFileMB} MB`
+              : "unlimited"
+            : "unknown";
+        setConnectionStatus(
+          "connected",
+          `Connected as ${profile.userId} • Max file: ${maxFileLabel} • ${profile.vaults.length} vault(s)`
+        );
+        return true;
+      } catch (err) {
+        if (isStaleRender()) {
+          return false;
+        }
+        const msg = classifyConnectionError(err);
+        setConnectionStatus("error", msg);
+        if (options?.showErrorNotice) {
+          new Notice(t("settings_remote_connect_fail"));
+          new Notice(msg);
+        }
+        return false;
+      }
+    };
+
+    const scheduleAutoFetch = () => {
+      if (this.autoFetchTimer !== undefined) {
+        clearTimeout(this.autoFetchTimer);
+      }
+      this.autoFetchTimer = setTimeout(() => {
+        this.autoFetchTimer = undefined;
+        void fetchProfileAndVaults();
+      }, 400);
+    };
+
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_endpoint"))
+      .setDesc(t("settings_remote_endpoint_desc"))
+      .addText((text) =>
+        text
+          .setPlaceholder("https://sync.example.com")
+          .setValue(remote.endpointUrl ?? "")
+          .onChange(async (value) => {
+            ensureRemoteConfig(this.plugin.settings).endpointUrl = value.trim();
+            await this.plugin.saveSettings();
+            scheduleAutoFetch();
+          })
+      );
+
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_token"))
+      .setDesc(t("settings_remote_token_desc"))
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(remote.authTokenSecretId ?? "")
+          .onChange(async (value) => {
+            ensureRemoteConfig(this.plugin.settings).authTokenSecretId =
+              value?.trim() ?? "";
+            await this.plugin.saveSettings();
+            scheduleAutoFetch();
+          })
+      );
 
     new Setting(remoteDiv)
       .setName(t("settings_remote_vault"))
@@ -632,21 +850,21 @@ export class MynaSyncSettingTab extends PluginSettingTab {
               errors.msg = `${err}`;
             });
             if (res) {
-              if (client instanceof FakeFsRemote) {
-                const limits = client.getServerLimits();
-                if (limits.maxFileMB !== undefined) {
-                  this.plugin.serverMaxFileMB = limits.maxFileMB;
-                  skipLargeFilesSetting.setDesc(formatSkipLargeFilesDesc());
-                }
-              }
+              await fetchProfileAndVaults(undefined, { showErrorNotice: true });
               new Notice(t("settings_remote_connect_succ"));
             } else {
+              const msg = classifyConnectionError(
+                errors.msg || "Connection failed"
+              );
+              setConnectionStatus("error", msg);
               new Notice(t("settings_remote_connect_fail"));
               if (errors.msg) {
                 new Notice(errors.msg);
               }
             }
           } catch (err) {
+            const msg = classifyConnectionError(err);
+            setConnectionStatus("error", msg);
             new Notice(t("settings_remote_connect_fail"));
             new Notice(`${err}`);
           }
@@ -675,7 +893,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
 
     const basicDiv = createCollapsibleSection(containerEl, t("settings_basic"));
 
-    new Setting(basicDiv)
+    const passwordSetting = new Setting(basicDiv)
       .setName(t("settings_password"))
       .setDesc(t("settings_password_desc"))
       .addComponent((el) => {
@@ -698,6 +916,24 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
         return secretComp;
       });
+    const encryptionPillEl = (passwordSetting.nameEl ?? basicDiv).createEl(
+      "span",
+      {
+        cls: "myna-sync-encryption-pill",
+      }
+    );
+    const updateEncryptionPill = (secretId: string | undefined) => {
+      const encrypted = Boolean(secretId?.trim());
+      encryptionPillEl.className = `myna-sync-encryption-pill ${
+        encrypted ? "is-encrypted" : "is-unencrypted"
+      }`;
+      encryptionPillEl.setText(
+        encrypted
+          ? "End-to-end encrypted"
+          : "Unencrypted (files stored in plaintext)"
+      );
+    };
+    updateEncryptionPill(this.plugin.settings.passwordSecretId);
 
     new Setting(basicDiv)
       .setName(t("settings_autorun"))
@@ -756,29 +992,8 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             .onChange(async (val) => {
               this.plugin.settings.enableStatusBarInfo = val;
               await this.plugin.saveSettings();
-              new Notice(t("settings_enablestatusbar_reloadrequired_notice"));
+              this.plugin.setStatusBarVisible?.(val);
             });
-        });
-
-      new Setting(basicDiv)
-        .setName(t("settings_resetstatusbar_time"))
-        .setDesc(t("settings_resetstatusbar_time_desc"))
-        .addButton((button) => {
-          button.setButtonText(t("settings_resetstatusbar_button"));
-          button.onClick(async () => {
-            await upsertLastSuccessSyncTimeByVault(
-              this.plugin.db,
-              this.plugin.vaultRandomID,
-              -1
-            );
-            await upsertLastFailedSyncTimeByVault(
-              this.plugin.db,
-              this.plugin.vaultRandomID,
-              -1
-            );
-            this.plugin.updateLastSyncMsg(undefined, "not_syncing", null, null);
-            new Notice(t("settings_resetstatusbar_notice"));
-          });
         });
     }
 
@@ -886,15 +1101,11 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(advDiv)
       .setName(t("settings_syncunderscore"))
       .setDesc(t("settings_syncunderscore_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("disable", t("disable"));
-        dropdown.addOption("enable", t("enable"));
-        dropdown
-          .setValue(
-            `${this.plugin.settings.syncUnderscoreItems ? "enable" : "disable"}`
-          )
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.syncUnderscoreItems ?? false)
           .onChange(async (val) => {
-            this.plugin.settings.syncUnderscoreItems = val === "enable";
+            this.plugin.settings.syncUnderscoreItems = val;
             await this.plugin.saveSettings();
           });
       });
@@ -937,126 +1148,134 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
     });
 
-    const percentage1 = new Setting(advDiv)
-      .setName(t("settings_protectmodifypercentage"))
-      .setDesc(t("settings_protectmodifypercentage_desc"));
+    const formatProtectModifyDesc = (val: number): string => {
+      const base = t("settings_protectmodifypercentage_desc");
+      if (val >= 100) {
+        return `${base} Current: 100% (protection disabled).`;
+      }
+      if (val <= 0) {
+        return `${base} Current: 0% (block all modifications/deletions).`;
+      }
+      return `${base} Current: ${val}%.`;
+    };
 
-    const percentage2 = new Setting(advDiv)
-      .setName(t("settings_protectmodifypercentage_customfield"))
-      .setDesc(t("settings_protectmodifypercentage_customfield_desc"));
-    if ((this.plugin.settings.protectModifyPercentage ?? 50) % 10 === 0) {
-      percentage2.settingEl.addClass("settings-percentage-custom-hide");
-    }
-    let percentage2Text: TextComponent | undefined = undefined;
-    percentage2.addText((text) => {
-      text.inputEl.type = "number";
-      percentage2Text = text;
-      text
-        .setPlaceholder("0 ~ 100")
-        .setValue(`${this.plugin.settings.protectModifyPercentage ?? 50}`)
+    const initialProtectPct = Math.min(
+      100,
+      Math.max(0, this.plugin.settings.protectModifyPercentage ?? 50)
+    );
+    const protectSetting = new Setting(advDiv)
+      .setName(t("settings_protectmodifypercentage"))
+      .setDesc(formatProtectModifyDesc(initialProtectPct));
+
+    protectSetting.addSlider((slider) => {
+      slider.setLimits(0, 100, 5);
+      if (slider.sliderEl && initialProtectPct % 5 !== 0) {
+        slider.sliderEl.step = "any";
+      }
+      slider
+        .setValue(initialProtectPct)
+        .setDynamicTooltip()
         .onChange(async (val) => {
-          let k = Number.parseFloat(val.trim());
-          if (!Number.isNaN(k)) {
-            if (k < 0) {
-              k = 0;
-            } else if (k > 100) {
-              k = 100;
-            }
-            this.plugin.settings.protectModifyPercentage = k;
-            await this.plugin.saveSettings();
-          }
+          const clamped = Math.min(100, Math.max(0, val));
+          this.plugin.settings.protectModifyPercentage = clamped;
+          protectSetting.setDesc(formatProtectModifyDesc(clamped));
+          await this.plugin.saveSettings();
         });
     });
 
-    percentage1.addDropdown((dropdown) => {
-      for (const i of Array.from({ length: 11 }, (_x, idx) => idx * 10)) {
-        let desc = `${i}`;
-        if (i === 0) {
-          desc = t("settings_protectmodifypercentage_000_desc");
-        } else if (i === 50) {
-          desc = t("settings_protectmodifypercentage_050_desc");
-        } else if (i === 100) {
-          desc = t("settings_protectmodifypercentage_100_desc");
-        }
-        dropdown.addOption(`${i}`, desc);
+    const getSyncDirectionHint = (
+      mode: SyncDirectionType
+    ): { text: string; destructive: boolean } => {
+      switch (mode) {
+        case "incremental_push_only":
+          return {
+            text: "Uploads new and modified local files to remote. Remote files are never deleted.",
+            destructive: false,
+          };
+        case "incremental_pull_only":
+          return {
+            text: "Downloads new and modified remote files to this device. Local files are never deleted.",
+            destructive: false,
+          };
+        case "incremental_push_and_delete_only":
+          return {
+            text: "Warning (destructive mirror): Uploads local changes and deletes remote files that no longer exist locally.",
+            destructive: true,
+          };
+        case "incremental_pull_and_delete_only":
+          return {
+            text: "Warning (destructive mirror): Downloads remote changes and deletes local files that no longer exist remotely.",
+            destructive: true,
+          };
+        default:
+          return {
+            text: "Changes and deletions on either side sync to the other.",
+            destructive: false,
+          };
       }
+    };
+
+    const syncDirectionSetting = new Setting(advDiv).setName(
+      t("setting_syncdirection")
+    );
+    const syncDirectionDescRoot = syncDirectionSetting.descEl ?? advDiv;
+    syncDirectionDescRoot.createEl("div", {
+      cls: "myna-sync-direction-summary",
+      text: t("setting_syncdirection_desc"),
+    });
+    const syncDirectionHintEl = syncDirectionDescRoot.createEl("div", {
+      cls: "myna-sync-direction-hint",
+    });
+    const updateSyncDirectionHint = (mode: SyncDirectionType) => {
+      const hint = getSyncDirectionHint(mode);
+      syncDirectionHintEl.className = `myna-sync-direction-hint${
+        hint.destructive ? " is-destructive" : ""
+      }`;
+      syncDirectionHintEl.setText(hint.text);
+    };
+    const currentSyncDirection =
+      this.plugin.settings.syncDirection ?? "bidirectional";
+    updateSyncDirectionHint(currentSyncDirection);
+
+    syncDirectionSetting.addDropdown((dropdown) => {
       dropdown.addOption(
-        "custom",
-        t("settings_protectmodifypercentage_custom_desc")
+        "bidirectional",
+        t("setting_syncdirection_bidirectional_desc")
+      );
+      dropdown.addOption(
+        "incremental_push_only",
+        t("setting_syncdirection_incremental_push_only_desc")
+      );
+      dropdown.addOption(
+        "incremental_push_and_delete_only",
+        t("setting_syncdirection_incremental_push_and_delete_only_desc")
+      );
+      dropdown.addOption(
+        "incremental_pull_only",
+        t("setting_syncdirection_incremental_pull_only_desc")
+      );
+      dropdown.addOption(
+        "incremental_pull_and_delete_only",
+        t("setting_syncdirection_incremental_pull_and_delete_only_desc")
       );
 
-      const p = this.plugin.settings.protectModifyPercentage ?? 50;
-      let initVal = "custom";
-      if (p % 10 === 0) {
-        initVal = `${p}`;
-      } else {
-        percentage2.settingEl.removeClass("settings-percentage-custom-hide");
-      }
-      dropdown.setValue(initVal).onChange(async (val) => {
-        const k = Number.parseInt(val);
-        if (val === "custom" || Number.isNaN(k)) {
-          percentage2.settingEl.removeClass("settings-percentage-custom-hide");
-        } else {
-          this.plugin.settings.protectModifyPercentage = k;
-          percentage2.settingEl.addClass("settings-percentage-custom-hide");
-          percentage2Text?.setValue(`${k}`);
-          await this.plugin.saveSettings();
-        }
+      dropdown.setValue(currentSyncDirection).onChange(async (val) => {
+        const nextMode = val as SyncDirectionType;
+        this.plugin.settings.syncDirection = nextMode;
+        updateSyncDirectionHint(nextMode);
+        await this.plugin.saveSettings();
       });
     });
-
-    new Setting(advDiv)
-      .setName(t("setting_syncdirection"))
-      .setDesc(stringToFragment(t("setting_syncdirection_desc")))
-      .addDropdown((dropdown) => {
-        dropdown.addOption(
-          "bidirectional",
-          t("setting_syncdirection_bidirectional_desc")
-        );
-        dropdown.addOption(
-          "incremental_push_only",
-          t("setting_syncdirection_incremental_push_only_desc")
-        );
-        dropdown.addOption(
-          "incremental_pull_only",
-          t("setting_syncdirection_incremental_pull_only_desc")
-        );
-        dropdown.addOption(
-          "incremental_push_and_delete_only",
-          t("setting_syncdirection_incremental_push_and_delete_only_desc")
-        );
-        dropdown.addOption(
-          "incremental_pull_and_delete_only",
-          t("setting_syncdirection_incremental_pull_and_delete_only_desc")
-        );
-
-        dropdown
-          .setValue(this.plugin.settings.syncDirection ?? "bidirectional")
-          .onChange(async (val) => {
-            this.plugin.settings.syncDirection = val as SyncDirectionType;
-            await this.plugin.saveSettings();
-          });
-      });
 
     if (Platform.isMobile) {
       new Setting(advDiv)
         .setName(t("settings_enablemobilestatusbar"))
         .setDesc(t("settings_enablemobilestatusbar_desc"))
-        .addDropdown((dropdown) => {
-          dropdown
-            .addOption("enable", t("enable"))
-            .addOption("disable", t("disable"));
-
-          dropdown
-            .setValue(
-              `${
-                this.plugin.settings.enableMobileStatusBar
-                  ? "enable"
-                  : "disable"
-              }`
-            )
+        .addToggle((toggle) => {
+          toggle
+            .setValue(this.plugin.settings.enableMobileStatusBar ?? false)
             .onChange(async (val) => {
-              if (val === "enable") {
+              if (val) {
                 this.plugin.settings.enableMobileStatusBar = true;
                 this.plugin.appContainerObserver =
                   changeMobileStatusBar("enable");
@@ -1120,9 +1339,16 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           this.plugin.unload();
         });
       });
+
+    void fetchProfileAndVaults();
   }
 
   hide() {
+    this.displayGeneration++;
+    if (this.autoFetchTimer !== undefined) {
+      clearTimeout(this.autoFetchTimer);
+      this.autoFetchTimer = undefined;
+    }
     const { containerEl } = this;
     containerEl.empty();
     super.hide();

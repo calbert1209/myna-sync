@@ -233,7 +233,7 @@ func envDuration(key string, defaultVal time.Duration) time.Duration {
 
 func runTokenCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myna-sync-server token <mint|revoke> [flags]")
+		return errors.New("usage: myna-sync-server token <mint|inspect|revoke> [flags]")
 	}
 
 	switch args[0] {
@@ -243,6 +243,9 @@ func runTokenCommand(args []string) error {
 			return errors.New("MYNA_AUTH_SECRET environment variable is required")
 		}
 		return auth.RunTokenMint(args[1:], []byte(secret), os.Stdout)
+
+	case "inspect":
+		return auth.RunTokenInspect(args[1:], []byte(os.Getenv("MYNA_AUTH_SECRET")), os.Stdout)
 
 	case "revoke":
 		ctx := context.Background()
@@ -254,7 +257,7 @@ func runTokenCommand(args []string) error {
 		return auth.RunTokenRevoke(ctx, args[1:], newStoreObjectReader(store), newStoreObjectWriter(store), os.Stdout)
 
 	default:
-		return fmt.Errorf("unknown token subcommand %q (expected mint or revoke)", args[0])
+		return fmt.Errorf("unknown token subcommand %q (expected mint, inspect, or revoke)", args[0])
 	}
 }
 

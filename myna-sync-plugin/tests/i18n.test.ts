@@ -198,6 +198,16 @@ describe("i18n locale files", () => {
         !/\bs3\b/i.test(parsed.settings_resetcache_desc),
         `${name}.json settings_resetcache_desc should not mention S3`
       );
+      assert.ok(
+        !parsed.syncrun_step1.includes("{{serviceType}}") &&
+          !parsed.syncrun_shortstep1.includes("{{serviceType}}"),
+        `${name}.json syncrun_step1/shortstep1 should not leak {{serviceType}}`
+      );
+      assert.ok(
+        !parsed.syncrun_shortstep1.includes("1/2") &&
+          !parsed.syncrun_shortstep2.includes("2/2"),
+        `${name}.json info-level shortstep toasts should not contain 1/2 or 2/2`
+      );
     }
   });
 });

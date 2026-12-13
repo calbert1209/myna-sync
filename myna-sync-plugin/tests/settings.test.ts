@@ -53,6 +53,17 @@ interface StubSecret {
   triggerChange(v: string | null): Promise<void>;
 }
 
+interface StubSlider {
+  value: number;
+  sliderEl: { step: string };
+  triggerChange: (value: number) => Promise<void>;
+}
+
+interface StubToggle {
+  value: boolean;
+  triggerChange: (value: boolean) => Promise<void>;
+}
+
 interface StubSettingRecord {
   name: string;
   desc: string | DocumentFragment;
@@ -60,6 +71,8 @@ interface StubSettingRecord {
   dropdowns: StubDropdown[];
   buttons: StubButton[];
   secrets: StubSecret[];
+  sliders: StubSlider[];
+  toggles: StubToggle[];
 }
 
 function attachObsidianDomHelpers(doc: Document, proto: any): void {
@@ -218,6 +231,8 @@ describe("settings UI and vault management", () => {
           dropdowns: [],
           buttons: [],
           secrets: [],
+          sliders: [],
+          toggles: [],
         };
         settingRecords.push(this.record);
       }
@@ -332,17 +347,53 @@ describe("settings UI and vault management", () => {
         return this;
       }
       addToggle(cb: (t: any) => unknown) {
+        let changeCb: ((v: boolean) => unknown) | undefined;
         const toggle = {
           value: false,
           setValue(v: boolean) {
             this.value = v;
             return this;
           },
-          onChange() {
+          onChange(fn: (v: boolean) => unknown) {
+            changeCb = fn;
             return this;
           },
+          async triggerChange(v: boolean) {
+            this.value = v;
+            await changeCb?.(v);
+          },
         };
+        this.record.toggles.push(toggle);
         cb(toggle);
+        return this;
+      }
+      addSlider(cb: (s: any) => unknown) {
+        let changeCb: ((v: number) => unknown) | undefined;
+        const slider = {
+          value: 0,
+          sliderEl: { step: "5" },
+          setLimits(_min: number, _max: number, step: number) {
+            this.sliderEl.step = String(step);
+            return this;
+          },
+          setValue(v: number) {
+            this.value = v;
+            return this;
+          },
+          setDynamicTooltip() {
+            return this;
+          },
+          onChange(fn: (v: number) => unknown) {
+            changeCb = fn;
+            return this;
+          },
+          async triggerChange(v: number) {
+            this.value = v;
+            await changeCb?.(v);
+          },
+        };
+        this.record.sliders.push(slider);
+        cb(slider);
         return this;
       }
       addComponent(cb: (el: HTMLElement) => unknown) {
@@ -681,9 +732,10 @@ describe("settings UI and vault management", () => {
     assert.equal(actionSetting.buttons[0].text, "Create");
 
     // Invalid slug should be rejected locally without hitting the network
+    const requestsBeforeCreate = recordedRequests.length;
     await inputSetting.texts[0].triggerChange("bad/vault");
     await actionSetting.buttons[0].triggerClick();
-    assert.equal(recordedRequests.length, 0);
+    assert.equal(recordedRequests.length, requestsBeforeCreate);
     assert.equal(openedModals[0].closed, false);
     assert.equal(harness.getSavedCount(), 0);
 
@@ -1250,5 +1302,66 @@ describe("settings UI and vault management", () => {
     const unlimitedDesc = readDesc(skipSettingUnlimited);
     assert.equal(unlimitedDesc.includes("0 MB"), false);
     assert.equal(unlimitedDesc.toLowerCase().includes("exceeds"), false);
+  });
+
+  it("should render syncUnderscoreItems as toggle and preserve float protectModifyPercentage (12.5) in unified slider", async () => {
+    const harness = createHarness();
+    harness.plugin.settings.protectModifyPercentage = 12.5;
+    harness.plugin.settings.syncUnderscoreItems = true;
+
+    const tab = new settingsModule.MynaSyncSettingTab(
+      harness.app as any,
+      harness.plugin as any
+    );
+    tab.display();
+
+    const underscoreSetting = findSetting("Sync _ Files Or Folders");
+    assert.equal(underscoreSetting.dropdowns.length, 0);
+    assert.equal(underscoreSetting.toggles.length, 1);
+    assert.equal(underscoreSetting.toggles[0].value, true);
+
+    await underscoreSetting.toggles[0].triggerChange(false);
+    assert.equal(harness.plugin.settings.syncUnderscoreItems, false);
+
+    const protectSettings = settingRecords.filter((r) =>
+      r.name.includes("Modification Above Percentage")
+    );
+    assert.equal(protectSettings.length, 1);
+    assert.equal(protectSettings[0].sliders.length, 1);
+    assert.equal(protectSettings[0].sliders[0].value, 12.5);
+    assert.equal(protectSettings[0].sliders[0].sliderEl.step, "any");
+    assert.equal(harness.plugin.settings.protectModifyPercentage, 12.5);
+  });
+
+  it("should render Sync Direction with human presets and preserve exact SyncDirectionType enum values", async () => {
+    const harness = createHarness();
+    const tab = new settingsModule.MynaSyncSettingTab(
+      harness.app as any,
+      harness.plugin as any
+    );
+    tab.display();
+
+    const dirSetting = findSetting("Sync Direction");
+    assert.equal(dirSetting.name, "Sync Direction");
+    assert.equal(dirSetting.name.toLowerCase().includes("experimental"), false);
+    const dropdown = dirSetting.dropdowns[0];
+    assert.ok(dropdown);
+    assert.deepEqual(
+      dropdown.options.map((o) => o.value),
+      [
+        "bidirectional",
+        "incremental_push_only",
+        "incremental_push_and_delete_only",
+        "incremental_pull_only",
+        "incremental_pull_and_delete_only",
+      ]
+    );
+    assert.equal(dropdown.options[0].label, "Two-way sync (default)");
+
+    await dropdown.triggerChange("incremental_push_and_delete_only");
+    assert.equal(
+      harness.plugin.settings.syncDirection,
+      "incremental_push_and_delete_only"
+    );
   });
 });

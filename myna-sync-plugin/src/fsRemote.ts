@@ -76,6 +76,58 @@ export interface VaultInfo {
   createdAt: string;
 }
 
+export interface ProfileAndVaults {
+  userId: string;
+  maxFileMB?: number;
+  vaults: VaultInfo[];
+}
+
+export function classifyConnectionError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes("cert") ||
+    lower.includes("self-signed") ||
+    lower.includes("self signed") ||
+    lower.includes("unable to verify") ||
+    lower.includes("ssl") ||
+    lower.includes("tls") ||
+    lower.includes("err_tls") ||
+    lower.includes("depth_zero_self_signed")
+  ) {
+    return `TLS/certificate trust error: ${raw}. If using a self-signed CA (especially on iOS), install and trust the root certificate on this device.`;
+  }
+
+  if (
+    lower.includes("authentication rejected") ||
+    /\b401\b/.test(lower) ||
+    /\b403\b/.test(lower)
+  ) {
+    return `Authentication failed (401/403): invalid, expired, or revoked access token. Check or regenerate your token.`;
+  }
+
+  if (/\b502\b/.test(lower) || /\b504\b/.test(lower)) {
+    return `Reverse-proxy error (502/504): check that your proxy and myna-sync-server are running and reachable.`;
+  }
+
+  if (/\b413\b/.test(lower) || lower.includes("payload too large")) {
+    return `Payload too large (413): check your reverse-proxy upload size limit (e.g. client_max_body_size).`;
+  }
+
+  if (
+    lower.includes("enotfound") ||
+    lower.includes("econnrefused") ||
+    lower.includes("etimedout") ||
+    lower.includes("err_name_not_resolved") ||
+    lower.includes("failed to fetch")
+  ) {
+    return `Server unreachable: check the endpoint URL and network connection (${raw}).`;
+  }
+
+  return raw;
+}
+
 interface MeResponse {
   userId: string;
   maxFileMB?: number;
@@ -236,6 +288,7 @@ export class FakeFsRemote extends FakeFs {
   private activeVaultId: string;
   private cachedUserId?: string;
   private cachedMaxFileMB?: number;
+  private walkSizeCache = new Map<string, number>();
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly randomFn: () => number;
 
@@ -362,6 +415,18 @@ export class FakeFsRemote extends FakeFs {
     return data.vaults ?? [];
   }
 
+  /**
+   * Fetch authenticated user profile/limits and remote vault list together.
+   */
+  async getProfileAndVaults(): Promise<ProfileAndVaults> {
+    const [me, vaults] = await Promise.all([this.fetchMe(), this.listVaults()]);
+    return {
+      userId: me.userId,
+      maxFileMB: this.cachedMaxFileMB,
+      vaults,
+    };
+  }
+
   async createVault(vaultId: string): Promise<VaultInfo> {
     const rsp = await this.doRequest("/v1/vaults", {
       method: "POST",
@@ -451,6 +516,7 @@ export class FakeFsRemote extends FakeFs {
 
   private async _walk(partial: boolean): Promise<Entity[]> {
     this.synthFoldersCache = {};
+    this.walkSizeCache.clear();
     const encodedVault = encodeURIComponent(this.activeVaultId);
     const objects: ServerObjectEntity[] = [];
     let cursor = "";
@@ -493,6 +559,14 @@ export class FakeFsRemote extends FakeFs {
     for (const obj of objects) {
       const entity = fromServerObjectToEntity(obj);
       realEntities.add(entity.key!);
+      if (
+        entity.key &&
+        !entity.key.endsWith("/") &&
+        typeof obj.size === "number" &&
+        Number.isFinite(obj.size)
+      ) {
+        this.walkSizeCache.set(entity.key, obj.size);
+      }
       res.push(entity);
       this.updateSynthFoldersForKey(
         entity.key!,
@@ -766,8 +840,11 @@ export class FakeFsRemote extends FakeFs {
       throw new Error(`you should not call readFile on folder ${key}`);
     }
 
-    const head = await this.headObject(key);
-    const size = head.size;
+    const cachedSize = this.walkSizeCache.get(key);
+    const size =
+      cachedSize !== undefined && cachedSize <= LARGE_DOWNLOAD_THRESHOLD
+        ? cachedSize
+        : (await this.headObject(key)).size;
     if (size === 0) {
       return new ArrayBuffer(0);
     }

@@ -97,46 +97,57 @@ func MintToken(secret []byte, claims Claims) (string, error) {
 	return signingInput + "." + encodedSig, nil
 }
 
+// ParseTokenUnverified decodes and validates the structure and claims of an ms1 token
+// without checking its HMAC signature or expiration time.
+func ParseTokenUnverified(token string) (*Claims, string, []byte, error) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 || parts[0] != tokenVersion || parts[1] == "" || parts[2] == "" {
+		return nil, "", nil, ErrInvalidToken
+	}
+
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(sig) != sha256.Size {
+		return nil, "", nil, ErrInvalidToken
+	}
+
+	payloadJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, "", nil, ErrInvalidToken
+	}
+
+	var claims Claims
+	if err := json.Unmarshal(payloadJSON, &claims); err != nil {
+		return nil, "", nil, ErrInvalidToken
+	}
+
+	if err := validateClaims(claims); err != nil {
+		return nil, "", nil, err
+	}
+
+	return &claims, parts[0] + "." + parts[1], sig, nil
+}
+
 // VerifyToken parses, verifies the HMAC-SHA256 signature, and validates claims at now.
 func VerifyToken(secret []byte, token string, now time.Time) (*Claims, error) {
 	if len(secret) == 0 {
 		return nil, fmt.Errorf("%w: empty signing secret", ErrInvalidToken)
 	}
 
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 || parts[0] != tokenVersion || parts[1] == "" || parts[2] == "" {
-		return nil, ErrInvalidToken
+	claims, signingInput, sig, err := ParseTokenUnverified(token)
+	if err != nil {
+		return nil, err
 	}
 
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || len(sig) != sha256.Size {
-		return nil, ErrInvalidToken
-	}
-
-	expectedSig := computeMAC(secret, parts[0]+"."+parts[1])
+	expectedSig := computeMAC(secret, signingInput)
 	if !hmac.Equal(sig, expectedSig) {
 		return nil, ErrInvalidToken
-	}
-
-	payloadJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, ErrInvalidToken
-	}
-
-	var claims Claims
-	if err := json.Unmarshal(payloadJSON, &claims); err != nil {
-		return nil, ErrInvalidToken
-	}
-
-	if err := validateClaims(claims); err != nil {
-		return nil, err
 	}
 
 	if claims.Exp > 0 && now.Unix() >= claims.Exp {
 		return nil, ErrTokenExpired
 	}
 
-	return &claims, nil
+	return claims, nil
 }
 
 // HMACAuthenticator verifies Authorization: Bearer ms1 tokens and checks optional revocations.
