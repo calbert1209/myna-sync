@@ -124,13 +124,14 @@ jobs:
         run: xvfb-run -a npx wdio run wdio.conf.mts
 
   ci-gate:
-    needs: [server-ci, plugin-ci, e2e]
+    needs: [changes, server-ci, plugin-ci, e2e]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check job results
         run: |
           for result in \
+            "${{ needs.changes.result }}" \
             "${{ needs.server-ci.result }}" \
             "${{ needs.plugin-ci.result }}" \
             "${{ needs.e2e.result }}"; do
