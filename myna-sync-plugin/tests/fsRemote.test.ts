@@ -91,6 +91,7 @@ function createRemoteConfig(
 describe("FakeFsRemote tests", () => {
   let origLoad: (request: string, parent: unknown, isMain: boolean) => unknown;
   let FakeFsRemote: typeof import("../src/fsRemote").FakeFsRemote;
+  let classifyConnectionError: typeof import("../src/fsRemote").classifyConnectionError;
 
   const clearCachedModules = () => {
     for (const rel of ["../src/fsRemote", "../src/fsGetter", "../src/misc"]) {
@@ -115,7 +116,7 @@ describe("FakeFsRemote tests", () => {
     };
 
     clearCachedModules();
-    ({ FakeFsRemote } = require("../src/fsRemote"));
+    ({ FakeFsRemote, classifyConnectionError } = require("../src/fsRemote"));
   });
 
   after(() => {
@@ -1399,6 +1400,63 @@ describe("FakeFsRemote tests", () => {
     assert.deepEqual(
       recordedRequests.map((r) => r.method),
       ["HEAD", "GET"]
+    );
+  });
+
+  it("getProfileAndVaults fetches /v1/me and /v1/vaults together", async () => {
+    const fs = new FakeFsRemote(createRemoteConfig(), {
+      sleep: async () => {},
+    });
+    activeHandler = async (req) => {
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/v1/me") {
+        return jsonResponse(200, { userId: "alice", maxFileMB: 10 });
+      }
+      if (req.method === "GET" && url.pathname === "/v1/vaults") {
+        return jsonResponse(200, {
+          vaults: [
+            { id: "default", createdAt: "2026-01-01T00:00:00Z" },
+            { id: "work", createdAt: "2026-01-02T00:00:00Z" },
+          ],
+        });
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    };
+
+    const profile = await fs.getProfileAndVaults();
+    assert.equal(profile.userId, "alice");
+    assert.equal(profile.maxFileMB, 10);
+    assert.equal(profile.vaults.length, 2);
+    assert.deepEqual(
+      profile.vaults.map((v) => v.id),
+      ["default", "work"]
+    );
+  });
+
+  it("classifyConnectionError returns actionable hints for TLS, 401/403, 502/504, and 413", () => {
+    assert.match(
+      classifyConnectionError(
+        new Error("DEPTH_ZERO_SELF_SIGNED_CERT: self signed certificate")
+      ),
+      /TLS\/certificate trust error/i
+    );
+    assert.match(
+      classifyConnectionError(
+        new Error("Authentication rejected (401): invalid token")
+      ),
+      /Authentication failed \(401\/403\)/i
+    );
+    assert.match(
+      classifyConnectionError(
+        new Error("Remote request failed with HTTP 502: bad gateway")
+      ),
+      /Reverse-proxy error \(502\/504\)/i
+    );
+    assert.match(
+      classifyConnectionError(
+        new Error("Payload too large (413): limit exceeded")
+      ),
+      /Payload too large \(413\)/i
     );
   });
 });

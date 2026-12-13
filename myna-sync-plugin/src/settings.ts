@@ -21,7 +21,7 @@ import {
 import { resolveRuntimeSecrets } from "./configPersist";
 import type { TranslatedCryptoError } from "./cryptoErrors";
 import { getClient } from "./fsGetter";
-import { FakeFsRemote, MEBIBYTE } from "./fsRemote";
+import { FakeFsRemote, MEBIBYTE, classifyConnectionError } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
 import {
   type InternalDBs,
@@ -471,6 +471,8 @@ export class SyncCryptoErrorModal extends Modal {
 
 export class MynaSyncSettingTab extends PluginSettingTab {
   readonly plugin: MynaSyncPluginLike;
+  private displayGeneration = 0;
+  private autoFetchTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(app: App, plugin: MynaSyncPluginLike) {
     super(app, plugin);
@@ -482,6 +484,15 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     containerEl.style.setProperty("overflow-wrap", "break-word");
 
     containerEl.empty();
+
+    const renderGeneration = ++this.displayGeneration;
+    if (this.autoFetchTimer !== undefined) {
+      clearTimeout(this.autoFetchTimer);
+      this.autoFetchTimer = undefined;
+    }
+    const isStaleRender = (): boolean =>
+      renderGeneration !== this.displayGeneration ||
+      containerEl.children.length === 0;
 
     const t = (x: TransItemType, vars?: Record<string, string>) => {
       return this.plugin.i18n.t(x, vars);
@@ -507,43 +518,43 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       text: t("settings_remote_desc"),
     });
 
-    new Setting(remoteDiv)
-      .setName(t("settings_remote_endpoint"))
-      .setDesc(t("settings_remote_endpoint_desc"))
-      .addText((text) =>
-        text
-          .setPlaceholder("https://sync.example.com")
-          .setValue(remote.endpointUrl ?? "")
-          .onChange(async (value) => {
-            ensureRemoteConfig(this.plugin.settings).endpointUrl = value.trim();
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(remoteDiv)
-      .setName(t("settings_remote_token"))
-      .setDesc(t("settings_remote_token_desc"))
-      .addComponent((el) =>
-        new SecretComponent(this.app, el)
-          .setValue(remote.authTokenSecretId ?? "")
-          .onChange(async (value) => {
-            ensureRemoteConfig(this.plugin.settings).authTokenSecretId =
-              value?.trim() ?? "";
-            await this.plugin.saveSettings();
-          })
-      );
+    const connectionStatusEl = remoteDiv.createEl("div", {
+      cls: "myna-sync-connection-status",
+    });
+    const setConnectionStatus = (
+      state: "idle" | "pending" | "connected" | "error",
+      text: string
+    ) => {
+      if (isStaleRender()) {
+        return;
+      }
+      const extraClass =
+        state === "connected"
+          ? " is-connected"
+          : state === "error"
+            ? " is-error"
+            : "";
+      connectionStatusEl.className = `myna-sync-connection-status${extraClass}`;
+      connectionStatusEl.setText(text);
+    };
 
     let vaultDropdown: DropdownComponent | undefined;
     let knownVaultIds: string[] = [];
     const currentVaultId = remote.vaultId?.trim() || "default";
 
     const refreshVaults = async (preferredVaultId?: string) => {
+      if (isStaleRender()) {
+        return;
+      }
       const resolved = resolveRuntimeSecrets(
         this.app.secretStorage,
         this.plugin.settings
       );
       const client = new FakeFsRemote(ensureRemoteConfig(resolved));
       const vaults = await client.listVaults();
+      if (isStaleRender()) {
+        return;
+      }
       knownVaultIds = vaults.map((v) => v.id);
 
       const targetRemote = ensureRemoteConfig(this.plugin.settings);
@@ -570,6 +581,146 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveSettings();
       }
     };
+
+    const fetchProfileAndVaults = async (
+      preferredVaultId?: string,
+      options?: { showErrorNotice?: boolean }
+    ): Promise<boolean> => {
+      if (isStaleRender()) {
+        return false;
+      }
+      const currentRemote = ensureRemoteConfig(this.plugin.settings);
+      const endpoint = currentRemote.endpointUrl?.trim() ?? "";
+      const tokenSecretId = currentRemote.authTokenSecretId?.trim() ?? "";
+      const inlineToken = currentRemote.authToken?.trim() ?? "";
+
+      if (!endpoint || (!tokenSecretId && !inlineToken)) {
+        setConnectionStatus(
+          "idle",
+          "Not connected — enter an endpoint URL and access token."
+        );
+        return false;
+      }
+
+      if (tokenSecretId && !inlineToken) {
+        const storedSecret = this.app.secretStorage?.getSecret(tokenSecretId);
+        if (!storedSecret || !storedSecret.trim()) {
+          setConnectionStatus(
+            "error",
+            "Token missing or not configured — select or create a valid access token."
+          );
+          return false;
+        }
+      }
+
+      setConnectionStatus("pending", "Checking connection…");
+
+      try {
+        const resolved = resolveRuntimeSecrets(
+          this.app.secretStorage,
+          this.plugin.settings
+        );
+        const client = new FakeFsRemote(ensureRemoteConfig(resolved));
+        const profile = await client.getProfileAndVaults();
+        if (isStaleRender()) {
+          return false;
+        }
+
+        knownVaultIds = profile.vaults.map((v) => v.id);
+        const targetRemote = ensureRemoteConfig(this.plugin.settings);
+        const existing = targetRemote.vaultId?.trim() ?? "";
+        let selected = preferredVaultId?.trim() || existing;
+        let autoSelected = false;
+
+        if (!selected) {
+          if (knownVaultIds.length > 0) {
+            selected = knownVaultIds.includes("default")
+              ? "default"
+              : knownVaultIds[0];
+            targetRemote.vaultId = selected;
+            autoSelected = true;
+          } else {
+            selected = "default";
+          }
+        }
+
+        if (vaultDropdown) {
+          setVaultDropdownOptions(vaultDropdown, knownVaultIds, selected);
+        }
+        if (autoSelected) {
+          await this.plugin.saveSettings();
+        }
+        if (isStaleRender()) {
+          return false;
+        }
+
+        if (profile.maxFileMB !== undefined) {
+          this.plugin.serverMaxFileMB = profile.maxFileMB;
+          skipLargeFilesSetting?.setDesc(formatSkipLargeFilesDesc());
+        }
+
+        const maxFileLabel =
+          profile.maxFileMB !== undefined
+            ? profile.maxFileMB > 0
+              ? `${profile.maxFileMB} MB`
+              : "unlimited"
+            : "unknown";
+        setConnectionStatus(
+          "connected",
+          `Connected as ${profile.userId} • Max file: ${maxFileLabel} • ${profile.vaults.length} vault(s)`
+        );
+        return true;
+      } catch (err) {
+        if (isStaleRender()) {
+          return false;
+        }
+        const msg = classifyConnectionError(err);
+        setConnectionStatus("error", msg);
+        if (options?.showErrorNotice) {
+          new Notice(t("settings_remote_connect_fail"));
+          new Notice(msg);
+        }
+        return false;
+      }
+    };
+
+    const scheduleAutoFetch = () => {
+      if (this.autoFetchTimer !== undefined) {
+        clearTimeout(this.autoFetchTimer);
+      }
+      this.autoFetchTimer = setTimeout(() => {
+        this.autoFetchTimer = undefined;
+        void fetchProfileAndVaults();
+      }, 400);
+    };
+
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_endpoint"))
+      .setDesc(t("settings_remote_endpoint_desc"))
+      .addText((text) =>
+        text
+          .setPlaceholder("https://sync.example.com")
+          .setValue(remote.endpointUrl ?? "")
+          .onChange(async (value) => {
+            ensureRemoteConfig(this.plugin.settings).endpointUrl = value.trim();
+            await this.plugin.saveSettings();
+            scheduleAutoFetch();
+          })
+      );
+
+    new Setting(remoteDiv)
+      .setName(t("settings_remote_token"))
+      .setDesc(t("settings_remote_token_desc"))
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(remote.authTokenSecretId ?? "")
+          .onChange(async (value) => {
+            ensureRemoteConfig(this.plugin.settings).authTokenSecretId =
+              value?.trim() ?? "";
+            await this.plugin.saveSettings();
+            scheduleAutoFetch();
+          })
+      );
 
     new Setting(remoteDiv)
       .setName(t("settings_remote_vault"))
@@ -632,21 +783,21 @@ export class MynaSyncSettingTab extends PluginSettingTab {
               errors.msg = `${err}`;
             });
             if (res) {
-              if (client instanceof FakeFsRemote) {
-                const limits = client.getServerLimits();
-                if (limits.maxFileMB !== undefined) {
-                  this.plugin.serverMaxFileMB = limits.maxFileMB;
-                  skipLargeFilesSetting.setDesc(formatSkipLargeFilesDesc());
-                }
-              }
+              await fetchProfileAndVaults(undefined, { showErrorNotice: true });
               new Notice(t("settings_remote_connect_succ"));
             } else {
+              const msg = classifyConnectionError(
+                errors.msg || "Connection failed"
+              );
+              setConnectionStatus("error", msg);
               new Notice(t("settings_remote_connect_fail"));
               if (errors.msg) {
                 new Notice(errors.msg);
               }
             }
           } catch (err) {
+            const msg = classifyConnectionError(err);
+            setConnectionStatus("error", msg);
             new Notice(t("settings_remote_connect_fail"));
             new Notice(`${err}`);
           }
@@ -675,7 +826,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
 
     const basicDiv = createCollapsibleSection(containerEl, t("settings_basic"));
 
-    new Setting(basicDiv)
+    const passwordSetting = new Setting(basicDiv)
       .setName(t("settings_password"))
       .setDesc(t("settings_password_desc"))
       .addComponent((el) => {
@@ -698,6 +849,24 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
         return secretComp;
       });
+    const encryptionPillEl = (passwordSetting.nameEl ?? basicDiv).createEl(
+      "span",
+      {
+        cls: "myna-sync-encryption-pill",
+      }
+    );
+    const updateEncryptionPill = (secretId: string | undefined) => {
+      const encrypted = Boolean(secretId?.trim());
+      encryptionPillEl.className = `myna-sync-encryption-pill ${
+        encrypted ? "is-encrypted" : "is-unencrypted"
+      }`;
+      encryptionPillEl.setText(
+        encrypted
+          ? "End-to-end encrypted"
+          : "Unencrypted (files stored in plaintext)"
+      );
+    };
+    updateEncryptionPill(this.plugin.settings.passwordSecretId);
 
     new Setting(basicDiv)
       .setName(t("settings_autorun"))
@@ -1120,9 +1289,16 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           this.plugin.unload();
         });
       });
+
+    void fetchProfileAndVaults();
   }
 
   hide() {
+    this.displayGeneration++;
+    if (this.autoFetchTimer !== undefined) {
+      clearTimeout(this.autoFetchTimer);
+      this.autoFetchTimer = undefined;
+    }
     const { containerEl } = this;
     containerEl.empty();
     super.hide();

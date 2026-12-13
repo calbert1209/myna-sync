@@ -76,6 +76,58 @@ export interface VaultInfo {
   createdAt: string;
 }
 
+export interface ProfileAndVaults {
+  userId: string;
+  maxFileMB?: number;
+  vaults: VaultInfo[];
+}
+
+export function classifyConnectionError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (
+    lower.includes("cert") ||
+    lower.includes("self-signed") ||
+    lower.includes("self signed") ||
+    lower.includes("unable to verify") ||
+    lower.includes("ssl") ||
+    lower.includes("tls") ||
+    lower.includes("err_tls") ||
+    lower.includes("depth_zero_self_signed")
+  ) {
+    return `TLS/certificate trust error: ${raw}. If using a self-signed CA (especially on iOS), install and trust the root certificate on this device.`;
+  }
+
+  if (
+    lower.includes("authentication rejected") ||
+    /\b401\b/.test(lower) ||
+    /\b403\b/.test(lower)
+  ) {
+    return `Authentication failed (401/403): invalid, expired, or revoked access token. Check or regenerate your token.`;
+  }
+
+  if (/\b502\b/.test(lower) || /\b504\b/.test(lower)) {
+    return `Reverse-proxy error (502/504): check that your proxy and myna-sync-server are running and reachable.`;
+  }
+
+  if (/\b413\b/.test(lower) || lower.includes("payload too large")) {
+    return `Payload too large (413): check your reverse-proxy upload size limit (e.g. client_max_body_size).`;
+  }
+
+  if (
+    lower.includes("enotfound") ||
+    lower.includes("econnrefused") ||
+    lower.includes("etimedout") ||
+    lower.includes("err_name_not_resolved") ||
+    lower.includes("failed to fetch")
+  ) {
+    return `Server unreachable: check the endpoint URL and network connection (${raw}).`;
+  }
+
+  return raw;
+}
+
 interface MeResponse {
   userId: string;
   maxFileMB?: number;
@@ -361,6 +413,18 @@ export class FakeFsRemote extends FakeFs {
     const rsp = await this.doRequest("/v1/vaults", { method: "GET" });
     const data = parseJsonResponse<ListVaultsResponse>(rsp);
     return data.vaults ?? [];
+  }
+
+  /**
+   * Fetch authenticated user profile/limits and remote vault list together.
+   */
+  async getProfileAndVaults(): Promise<ProfileAndVaults> {
+    const [me, vaults] = await Promise.all([this.fetchMe(), this.listVaults()]);
+    return {
+      userId: me.userId,
+      maxFileMB: this.cachedMaxFileMB,
+      vaults,
+    };
   }
 
   async createVault(vaultId: string): Promise<VaultInfo> {

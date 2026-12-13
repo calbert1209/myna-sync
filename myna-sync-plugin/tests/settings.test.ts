@@ -681,9 +681,10 @@ describe("settings UI and vault management", () => {
     assert.equal(actionSetting.buttons[0].text, "Create");
 
     // Invalid slug should be rejected locally without hitting the network
+    const requestsBeforeCreate = recordedRequests.length;
     await inputSetting.texts[0].triggerChange("bad/vault");
     await actionSetting.buttons[0].triggerClick();
-    assert.equal(recordedRequests.length, 0);
+    assert.equal(recordedRequests.length, requestsBeforeCreate);
     assert.equal(openedModals[0].closed, false);
     assert.equal(harness.getSavedCount(), 0);
 

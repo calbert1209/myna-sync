@@ -62,3 +62,43 @@
 .myna-sync-collapsible-content {
   padding-top: 4px;
 }
+
+.myna-sync-connection-status {
+  margin: 6px 0 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: var(--font-ui-small);
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+}
+
+.myna-sync-connection-status.is-connected {
+  border-color: var(--color-green);
+  color: var(--text-normal);
+}
+
+.myna-sync-connection-status.is-error {
+  border-color: var(--color-red);
+  color: var(--text-error);
+}
+
+.myna-sync-encryption-pill {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.myna-sync-encryption-pill.is-encrypted {
+  background: rgba(var(--color-green-rgb), 0.15);
+  color: var(--text-success, var(--color-green));
+}
+
+.myna-sync-encryption-pill.is-unencrypted {
+  background: var(--background-modifier-hover);
+  color: var(--text-muted);
+}
