@@ -39,7 +39,10 @@ export interface MynaSyncPluginLike extends Plugin {
   appContainerObserver?: MutationObserver;
   serverMaxFileMB?: number;
   saveSettings(): Promise<void>;
-  syncRun(triggerSource?: SyncTriggerSourceType): Promise<void>;
+  syncRun(
+    triggerSource?: SyncTriggerSourceType,
+    options?: { bypassModifyProtection?: boolean }
+  ): Promise<void>;
   rescheduleAutoSync(intervalMs: number): void;
   setStatusBarVisible?(visible: boolean): void;
   updateLastSyncMsg(
@@ -396,6 +399,71 @@ export class ChangePasswordModal extends Modal {
     if (!this.committed) {
       this.options.onCancel?.();
     }
+  }
+}
+
+export class ProtectModifyAbortModal extends Modal {
+  readonly plugin: MynaSyncPluginLike;
+  readonly realModifyDeleteCount: number;
+  readonly allFilesCount: number;
+  readonly percentText: string;
+  readonly thresholdPercent: number;
+
+  constructor(
+    app: App,
+    plugin: MynaSyncPluginLike,
+    details: {
+      realModifyDeleteCount: number;
+      allFilesCount: number;
+      percentText: string;
+      protectModifyPercentage: number;
+    }
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.realModifyDeleteCount = details.realModifyDeleteCount;
+    this.allFilesCount = details.allFilesCount;
+    this.percentText = details.percentText;
+    this.thresholdPercent = details.protectModifyPercentage;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+
+    contentEl.createEl("h2", {
+      text: "Bulk Modification Protection Triggered",
+    });
+
+    contentEl.createEl("p", {
+      text: `${this.realModifyDeleteCount} / ${this.allFilesCount} files (${this.percentText}%) would be modified or deleted, exceeding your configured ${this.thresholdPercent}% safety threshold.`,
+    });
+
+    contentEl.createEl("p", {
+      text: "You can cancel to inspect your vault, or allow this sync once without changing your saved protection threshold.",
+    });
+
+    new Setting(contentEl)
+      .addButton((button) => {
+        button.setButtonText("Cancel");
+        button.onClick(() => {
+          this.close();
+        });
+      })
+      .addButton((button) => {
+        button.setButtonText("Allow Once & Sync Now");
+        button.setCta();
+        button.onClick(() => {
+          this.close();
+          void this.plugin.syncRun("manual", {
+            bypassModifyProtection: true,
+          });
+        });
+      });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
   }
 }
 
@@ -1033,15 +1101,11 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     new Setting(advDiv)
       .setName(t("settings_syncunderscore"))
       .setDesc(t("settings_syncunderscore_desc"))
-      .addDropdown((dropdown) => {
-        dropdown.addOption("disable", t("disable"));
-        dropdown.addOption("enable", t("enable"));
-        dropdown
-          .setValue(
-            `${this.plugin.settings.syncUnderscoreItems ? "enable" : "disable"}`
-          )
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.syncUnderscoreItems ?? false)
           .onChange(async (val) => {
-            this.plugin.settings.syncUnderscoreItems = val === "enable";
+            this.plugin.settings.syncUnderscoreItems = val;
             await this.plugin.saveSettings();
           });
       });
@@ -1084,72 +1148,39 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
     });
 
-    const percentage1 = new Setting(advDiv)
+    const formatProtectModifyDesc = (val: number): string => {
+      const base = t("settings_protectmodifypercentage_desc");
+      if (val >= 100) {
+        return `${base} Current: 100% (protection disabled).`;
+      }
+      if (val <= 0) {
+        return `${base} Current: 0% (block all modifications/deletions).`;
+      }
+      return `${base} Current: ${val}%.`;
+    };
+
+    const initialProtectPct = Math.min(
+      100,
+      Math.max(0, this.plugin.settings.protectModifyPercentage ?? 50)
+    );
+    const protectSetting = new Setting(advDiv)
       .setName(t("settings_protectmodifypercentage"))
-      .setDesc(t("settings_protectmodifypercentage_desc"));
+      .setDesc(formatProtectModifyDesc(initialProtectPct));
 
-    const percentage2 = new Setting(advDiv)
-      .setName(t("settings_protectmodifypercentage_customfield"))
-      .setDesc(t("settings_protectmodifypercentage_customfield_desc"));
-    if ((this.plugin.settings.protectModifyPercentage ?? 50) % 10 === 0) {
-      percentage2.settingEl.addClass("settings-percentage-custom-hide");
-    }
-    let percentage2Text: TextComponent | undefined = undefined;
-    percentage2.addText((text) => {
-      text.inputEl.type = "number";
-      percentage2Text = text;
-      text
-        .setPlaceholder("0 ~ 100")
-        .setValue(`${this.plugin.settings.protectModifyPercentage ?? 50}`)
+    protectSetting.addSlider((slider) => {
+      slider.setLimits(0, 100, 5);
+      if (slider.sliderEl && initialProtectPct % 5 !== 0) {
+        slider.sliderEl.step = "any";
+      }
+      slider
+        .setValue(initialProtectPct)
+        .setDynamicTooltip()
         .onChange(async (val) => {
-          let k = Number.parseFloat(val.trim());
-          if (!Number.isNaN(k)) {
-            if (k < 0) {
-              k = 0;
-            } else if (k > 100) {
-              k = 100;
-            }
-            this.plugin.settings.protectModifyPercentage = k;
-            await this.plugin.saveSettings();
-          }
-        });
-    });
-
-    percentage1.addDropdown((dropdown) => {
-      for (const i of Array.from({ length: 11 }, (_x, idx) => idx * 10)) {
-        let desc = `${i}`;
-        if (i === 0) {
-          desc = t("settings_protectmodifypercentage_000_desc");
-        } else if (i === 50) {
-          desc = t("settings_protectmodifypercentage_050_desc");
-        } else if (i === 100) {
-          desc = t("settings_protectmodifypercentage_100_desc");
-        }
-        dropdown.addOption(`${i}`, desc);
-      }
-      dropdown.addOption(
-        "custom",
-        t("settings_protectmodifypercentage_custom_desc")
-      );
-
-      const p = this.plugin.settings.protectModifyPercentage ?? 50;
-      let initVal = "custom";
-      if (p % 10 === 0) {
-        initVal = `${p}`;
-      } else {
-        percentage2.settingEl.removeClass("settings-percentage-custom-hide");
-      }
-      dropdown.setValue(initVal).onChange(async (val) => {
-        const k = Number.parseInt(val);
-        if (val === "custom" || Number.isNaN(k)) {
-          percentage2.settingEl.removeClass("settings-percentage-custom-hide");
-        } else {
-          this.plugin.settings.protectModifyPercentage = k;
-          percentage2.settingEl.addClass("settings-percentage-custom-hide");
-          percentage2Text?.setValue(`${k}`);
+          const clamped = Math.min(100, Math.max(0, val));
+          this.plugin.settings.protectModifyPercentage = clamped;
+          protectSetting.setDesc(formatProtectModifyDesc(clamped));
           await this.plugin.saveSettings();
-        }
-      });
+        });
     });
 
     new Setting(advDiv)
@@ -1189,21 +1220,11 @@ export class MynaSyncSettingTab extends PluginSettingTab {
       new Setting(advDiv)
         .setName(t("settings_enablemobilestatusbar"))
         .setDesc(t("settings_enablemobilestatusbar_desc"))
-        .addDropdown((dropdown) => {
-          dropdown
-            .addOption("enable", t("enable"))
-            .addOption("disable", t("disable"));
-
-          dropdown
-            .setValue(
-              `${
-                this.plugin.settings.enableMobileStatusBar
-                  ? "enable"
-                  : "disable"
-              }`
-            )
+        .addToggle((toggle) => {
+          toggle
+            .setValue(this.plugin.settings.enableMobileStatusBar ?? false)
             .onChange(async (val) => {
-              if (val === "enable") {
+              if (val) {
                 this.plugin.settings.enableMobileStatusBar = true;
                 this.plugin.appContainerObserver =
                   changeMobileStatusBar("enable");

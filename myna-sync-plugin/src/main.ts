@@ -40,8 +40,12 @@ import {
 } from "./localdb";
 import { changeMobileStatusBar } from "./misc";
 import { DEFAULT_PROFILER_CONFIG, Profiler } from "./profiler";
-import { MynaSyncSettingTab, SyncCryptoErrorModal } from "./settings";
-import { syncer } from "./sync";
+import {
+  MynaSyncSettingTab,
+  ProtectModifyAbortModal,
+  SyncCryptoErrorModal,
+} from "./settings";
+import { ProtectModifyAbortError, syncer } from "./sync";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   remote: DEFAULT_REMOTE_CONFIG,
@@ -134,7 +138,10 @@ export class MynaSyncPlugin extends Plugin {
   appContainerObserver?: MutationObserver;
   serverMaxFileMB?: number;
 
-  async syncRun(triggerSource: SyncTriggerSourceType = "manual") {
+  async syncRun(
+    triggerSource: SyncTriggerSourceType = "manual",
+    options?: { bypassModifyProtection?: boolean }
+  ) {
     let profiler: Profiler | undefined = undefined;
     if (this.settings.profiler?.enable ?? false) {
       profiler = new Profiler(
@@ -290,6 +297,14 @@ export class MynaSyncPlugin extends Plugin {
 
     const errNotifyFunc = async (s: SyncTriggerSourceType, error: Error) => {
       console.error(error);
+      if (error instanceof ProtectModifyAbortError) {
+        if (s === "manual") {
+          new ProtectModifyAbortModal(this.app, this, error).open();
+        } else {
+          new Notice(error.message, 10 * 1000);
+        }
+        return;
+      }
       const translated = translateCryptoError(error);
       if (translated !== null) {
         getNotice(s, `${translated.title}: ${translated.message}`, 10 * 1000);
@@ -410,7 +425,8 @@ export class MynaSyncPlugin extends Plugin {
         isWin: Platform.isWin,
         isMacOS: Platform.isMacOS,
         isIosApp: Platform.isIosApp,
-      }
+      },
+      options?.bypassModifyProtection ?? false
     );
     if (syncRes.serverMaxFileMB !== undefined) {
       this.serverMaxFileMB = syncRes.serverMaxFileMB;

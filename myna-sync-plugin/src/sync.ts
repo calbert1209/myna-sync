@@ -1494,6 +1494,29 @@ const dispatchOperationToActualV3 = async (
   return { createdConflictCopy: false };
 };
 
+export class ProtectModifyAbortError extends Error {
+  readonly protectModifyPercentage: number;
+  readonly realModifyDeleteCount: number;
+  readonly allFilesCount: number;
+  readonly percentText: string;
+
+  constructor(
+    message: string,
+    protectModifyPercentage: number,
+    realModifyDeleteCount: number,
+    allFilesCount: number
+  ) {
+    super(message);
+    this.name = "ProtectModifyAbortError";
+    this.protectModifyPercentage = protectModifyPercentage;
+    this.realModifyDeleteCount = realModifyDeleteCount;
+    this.allFilesCount = allFilesCount;
+    this.percentText = ((100 * realModifyDeleteCount) / allFilesCount).toFixed(
+      1
+    );
+  }
+}
+
 export const doActualSync = async (
   mixedEntityMappings: Record<string, MixedEntity>,
   fsLocal: FakeFs,
@@ -1509,7 +1532,8 @@ export const doActualSync = async (
   triggerSource: SyncTriggerSourceType,
   callbackSyncProcess?: any,
   onConflictCopyCreated?: () => void,
-  onIncompatiblePathSkipped?: (skipped: SkippedIncompatiblePath) => void
+  onIncompatiblePathSkipped?: (skipped: SkippedIncompatiblePath) => void,
+  bypassModifyProtection = false
 ) => {
   profiler?.addIndent();
   profiler?.insert("doActualSync: enter");
@@ -1541,6 +1565,7 @@ export const doActualSync = async (
   console.debug(`protectModifyPercentage: ${protectModifyPercentage}`);
 
   if (
+    !bypassModifyProtection &&
     protectModifyPercentage >= 0 &&
     realModifyDeleteCount >= 0 &&
     allFilesCount > 0
@@ -1563,7 +1588,12 @@ export const doActualSync = async (
 
       profiler?.insert("doActualSync: error branch");
       profiler?.removeIndent();
-      throw Error(errorStr);
+      throw new ProtectModifyAbortError(
+        errorStr,
+        protectModifyPercentage,
+        realModifyDeleteCount,
+        allFilesCount
+      );
     }
   }
 
@@ -1807,7 +1837,8 @@ export async function syncer(
     everythingOk: boolean
   ) => any,
   callbackSyncProcess?: any,
-  platform?: PlatformFlags
+  platform?: PlatformFlags,
+  bypassModifyProtection = false
 ) {
   console.info(`starting sync.`);
   markIsSyncingFunc(true);
@@ -2004,7 +2035,8 @@ export async function syncer(
         },
         (skipped) => {
           skippedIncompatiblePaths.push(skipped);
-        }
+        },
+        bypassModifyProtection
       );
       profiler?.insert(`finish step${step} (actual sync)`);
     } else {
