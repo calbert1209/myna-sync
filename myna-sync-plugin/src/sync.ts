@@ -25,6 +25,12 @@ import {
 import {
   DEFAULT_FILE_NAME_FOR_METADATAONREMOTE,
   DEFAULT_FILE_NAME_FOR_METADATAONREMOTE2,
+  type DeletionOnRemote,
+  type MetadataOnRemote,
+  buildRemoteDeletionsMap,
+  mergeMetadataOnRemote,
+  safeDeserializeMetadataOnRemote,
+  serializeMetadataOnRemote,
 } from "./metadataOnRemote";
 import {
   atWhichLevel,
@@ -458,7 +464,8 @@ const getSyncPlanInplace = async (
   profiler: Profiler | undefined,
   settings: MynaSyncPluginSettings,
   triggerSource: SyncTriggerSourceType,
-  configDir: string
+  configDir: string,
+  remoteDeletionsMap?: Map<string, number>
 ) => {
   profiler?.addIndent();
   profiler?.insert("getSyncPlanInplace: enter");
@@ -584,31 +591,44 @@ const getSyncPlanInplace = async (
               }
             }
           } else {
-            // then the folder is created on local
+            const deletedAt = remoteDeletionsMap?.get(key);
             if (
-              syncDirection === "incremental_push_only" ||
-              syncDirection === "incremental_push_and_delete_only"
+              deletedAt !== undefined &&
+              key !== `${configDir}/` &&
+              (local.mtimeCli ?? 0) <= deletedAt &&
+              (syncDirection === "bidirectional" ||
+                syncDirection === "incremental_pull_and_delete_only")
             ) {
-              mixedEntry.decisionBranch = 125;
-              mixedEntry.decision =
-                "folder_existed_local_then_also_create_remote";
+              mixedEntry.decisionBranch = 141;
+              mixedEntry.decision = "folder_to_be_deleted_on_local";
               mixedEntry.change = true;
-              keptFolder.add(getParentFolder(key));
-            } else if (
-              syncDirection === "incremental_pull_only" ||
-              syncDirection === "incremental_pull_and_delete_only"
-            ) {
-              mixedEntry.decisionBranch = 126;
-              mixedEntry.decision = "folder_to_skip";
-              mixedEntry.change = false;
-              keptFolder.add(getParentFolder(key));
             } else {
-              // bidirectional
-              mixedEntry.decisionBranch = 127;
-              mixedEntry.decision =
-                "folder_existed_local_then_also_create_remote";
-              mixedEntry.change = true;
-              keptFolder.add(getParentFolder(key));
+              // then the folder is created on local
+              if (
+                syncDirection === "incremental_push_only" ||
+                syncDirection === "incremental_push_and_delete_only"
+              ) {
+                mixedEntry.decisionBranch = 125;
+                mixedEntry.decision =
+                  "folder_existed_local_then_also_create_remote";
+                mixedEntry.change = true;
+                keptFolder.add(getParentFolder(key));
+              } else if (
+                syncDirection === "incremental_pull_only" ||
+                syncDirection === "incremental_pull_and_delete_only"
+              ) {
+                mixedEntry.decisionBranch = 126;
+                mixedEntry.decision = "folder_to_skip";
+                mixedEntry.change = false;
+                keptFolder.add(getParentFolder(key));
+              } else {
+                // bidirectional
+                mixedEntry.decisionBranch = 127;
+                mixedEntry.decision =
+                  "folder_existed_local_then_also_create_remote";
+                mixedEntry.change = true;
+                keptFolder.add(getParentFolder(key));
+              }
             }
           }
         } else if (local === undefined && remote !== undefined) {
@@ -974,27 +994,45 @@ const getSyncPlanInplace = async (
         // B is missing
 
         if (prevSync === undefined) {
-          // if A is not in the previous list, A is new
-          if (skipSizeLargerThan <= 0 || local.sizeEnc! <= skipSizeLargerThan) {
+          const deletedAt = remoteDeletionsMap?.get(key);
+          if (
+            deletedAt !== undefined &&
+            key !== `${configDir}/` &&
+            key !== `${configDir}/bookmarks.json` &&
+            (local.mtimeCli ?? 0) <= deletedAt &&
+            (syncDirection === "bidirectional" ||
+              syncDirection === "incremental_pull_and_delete_only")
+          ) {
+            mixedEntry.decisionBranch = 41;
+            mixedEntry.decision = "remote_is_deleted_thus_also_delete_local";
+            mixedEntry.change = true;
+          } else {
+            // if A is not in the previous list, A is new
             if (
-              syncDirection === "incremental_pull_only" ||
-              syncDirection === "incremental_pull_and_delete_only"
+              skipSizeLargerThan <= 0 ||
+              local.sizeEnc! <= skipSizeLargerThan
             ) {
-              mixedEntry.decisionBranch = 31;
-              mixedEntry.decision = "conflict_created_then_do_nothing";
+              if (
+                syncDirection === "incremental_pull_only" ||
+                syncDirection === "incremental_pull_and_delete_only"
+              ) {
+                mixedEntry.decisionBranch = 31;
+                mixedEntry.decision = "conflict_created_then_do_nothing";
+                mixedEntry.change = false;
+                keptFolder.add(getParentFolder(key));
+              } else {
+                mixedEntry.decisionBranch = 6;
+                mixedEntry.decision = "local_is_created_then_push";
+                mixedEntry.change = true;
+                keptFolder.add(getParentFolder(key));
+              }
+            } else {
+              mixedEntry.decisionBranch = 37;
+              mixedEntry.decision =
+                "local_is_created_too_large_then_do_nothing";
               mixedEntry.change = false;
               keptFolder.add(getParentFolder(key));
-            } else {
-              mixedEntry.decisionBranch = 6;
-              mixedEntry.decision = "local_is_created_then_push";
-              mixedEntry.change = true;
-              keptFolder.add(getParentFolder(key));
             }
-          } else {
-            mixedEntry.decisionBranch = 37;
-            mixedEntry.decision = "local_is_created_too_large_then_do_nothing";
-            mixedEntry.change = false;
-            keptFolder.add(getParentFolder(key));
           }
         } else if (
           (prevSync.mtimeSvr === local.mtimeCli ||
@@ -1533,7 +1571,8 @@ export const doActualSync = async (
   callbackSyncProcess?: any,
   onConflictCopyCreated?: () => void,
   onIncompatiblePathSkipped?: (skipped: SkippedIncompatiblePath) => void,
-  bypassModifyProtection = false
+  bypassModifyProtection = false,
+  onOperationSuccess?: (val: MixedEntity) => void
 ) => {
   profiler?.addIndent();
   profiler?.insert("doActualSync: enter");
@@ -1655,6 +1694,7 @@ export const doActualSync = async (
             fsEncrypt,
             db
           );
+          onOperationSuccess?.(val);
           if (dispatchRes.createdConflictCopy) {
             conflictCopyCount += 1;
             onConflictCopyCreated?.();
@@ -1813,6 +1853,54 @@ function isLocalPathWriteError(err: unknown): boolean {
 /**
  * Every input variable should be mockable, so that testable.
  */
+async function readRemoteMetadataSafe(
+  fsRemote: FakeFs,
+  remoteEntityList?: Entity[]
+): Promise<{ metadata?: MetadataOnRemote; corrupted: boolean }> {
+  const candidates = [
+    DEFAULT_FILE_NAME_FOR_METADATAONREMOTE,
+    DEFAULT_FILE_NAME_FOR_METADATAONREMOTE2,
+  ];
+  // If remoteEntityList was provided and we are in plaintext mode, check presence first
+  // (in E2EE mode fsEncrypt skips metadata files from remoteEntityList, so we still probe).
+  const hasAnyInList =
+    remoteEntityList === undefined ||
+    remoteEntityList.some(
+      (e) =>
+        e.key === DEFAULT_FILE_NAME_FOR_METADATAONREMOTE ||
+        e.key === DEFAULT_FILE_NAME_FOR_METADATAONREMOTE2 ||
+        e.keyRaw === DEFAULT_FILE_NAME_FOR_METADATAONREMOTE ||
+        e.keyRaw === DEFAULT_FILE_NAME_FOR_METADATAONREMOTE2
+    );
+
+  // If remoteEntityList is non-empty and none of the items are metadata,
+  // still allow probing when E2EE might have filtered it out, but skip if list is empty.
+  if (
+    remoteEntityList !== undefined &&
+    remoteEntityList.length === 0 &&
+    !hasAnyInList
+  ) {
+    return { metadata: undefined, corrupted: false };
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const buf = await fsRemote.readFile(candidate);
+      const parsed = safeDeserializeMetadataOnRemote(buf);
+      if (parsed.corrupted) {
+        console.error(
+          `Corrupted remote metadata (${candidate}): ${parsed.errorMessage ?? "unknown error"}`
+        );
+        return { metadata: undefined, corrupted: true };
+      }
+      return { metadata: parsed.metadata, corrupted: false };
+    } catch {
+      // File does not exist on remote or is unreadable; try next candidate
+    }
+  }
+  return { metadata: undefined, corrupted: false };
+}
+
 export async function syncer(
   fsLocal: FakeFs,
   fsRemote: FakeFs,
@@ -1901,6 +1989,9 @@ export async function syncer(
     const remoteEntityList = await fsEncrypt.walk();
     profiler?.insert(`finish step${step} (list remote)`);
 
+    const remoteMetaRes = await readRemoteMetadataSafe(fsRemote);
+    const remoteDeletionsMap = buildRemoteDeletionsMap(remoteMetaRes.metadata);
+
     step = 4;
     await notifyFunc?.(triggerSource, step);
     await ribboonFunc?.(triggerSource, step);
@@ -1950,7 +2041,8 @@ export async function syncer(
       profiler,
       settings,
       triggerSource,
-      configDir
+      configDir,
+      remoteDeletionsMap
     );
     if (
       effectiveMaxUploadBytes > 0 &&
@@ -2021,28 +2113,86 @@ export async function syncer(
       await notifyFunc?.(triggerSource, step);
       await ribboonFunc?.(triggerSource, step);
       await statusBarFunc?.(triggerSource, step, everythingOk);
-      await doActualSync(
-        mixedEntityMappings,
-        fsLocal,
-        fsEncrypt,
-        vaultRandomID,
-        profileID,
-        settings.concurrency ?? 5,
-        settings.protectModifyPercentage ?? 50,
-        getProtectModifyPercentageErrorStrFunc,
-        db,
-        profiler,
-        resolvedConflictAction,
-        triggerSource,
-        callbackSyncProcess,
-        () => {
-          conflictCopyCount += 1;
-        },
-        (skipped) => {
-          skippedIncompatiblePaths.push(skipped);
-        },
-        bypassModifyProtection
-      );
+
+      const succeededRemoteDeletions: DeletionOnRemote[] = [];
+      const succeededResurrections = new Set<string>();
+      const onOperationSuccess = (val: MixedEntity) => {
+        if (
+          val.decision === "local_is_deleted_thus_also_delete_remote" ||
+          val.decision === "folder_to_be_deleted_on_remote" ||
+          val.decision === "folder_to_be_deleted_on_both"
+        ) {
+          succeededRemoteDeletions.push({
+            key: val.key,
+            actionWhen: Date.now(),
+          });
+        } else if (
+          val.decision === "local_is_created_then_push" ||
+          val.decision === "local_is_modified_then_push" ||
+          val.decision === "folder_existed_local_then_also_create_remote" ||
+          val.decision === "conflict_created_then_keep_local" ||
+          val.decision === "conflict_modified_then_keep_local"
+        ) {
+          succeededResurrections.add(val.key);
+        }
+      };
+
+      try {
+        await doActualSync(
+          mixedEntityMappings,
+          fsLocal,
+          fsEncrypt,
+          vaultRandomID,
+          profileID,
+          settings.concurrency ?? 5,
+          settings.protectModifyPercentage ?? 50,
+          getProtectModifyPercentageErrorStrFunc,
+          db,
+          profiler,
+          resolvedConflictAction,
+          triggerSource,
+          callbackSyncProcess,
+          () => {
+            conflictCopyCount += 1;
+          },
+          (skipped) => {
+            skippedIncompatiblePaths.push(skipped);
+          },
+          bypassModifyProtection,
+          onOperationSuccess
+        );
+      } finally {
+        if (
+          succeededRemoteDeletions.length > 0 ||
+          remoteMetaRes.corrupted ||
+          (remoteMetaRes.metadata !== undefined &&
+            succeededResurrections.size > 0)
+        ) {
+          try {
+            const latestMetaRes = await readRemoteMetadataSafe(fsRemote);
+            const merged = mergeMetadataOnRemote(
+              latestMetaRes.metadata,
+              succeededRemoteDeletions,
+              succeededResurrections
+            );
+            const payload = new TextEncoder().encode(
+              serializeMetadataOnRemote(merged)
+            );
+            const now = Date.now();
+            await fsRemote.writeFile(
+              DEFAULT_FILE_NAME_FOR_METADATAONREMOTE,
+              payload.buffer as ArrayBuffer,
+              now,
+              now
+            );
+          } catch (metaWriteErr) {
+            console.error(
+              "Failed to update remote deletion metadata:",
+              metaWriteErr
+            );
+          }
+        }
+      }
       profiler?.insert(`finish step${step} (actual sync)`);
     } else {
       await notifyFunc?.(triggerSource, step);
