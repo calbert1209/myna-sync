@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      plugin: ${{ steps.filter.outputs.plugin }}
+      server: ${{ steps.filter.outputs.server }}
+      workflow: ${{ steps.filter.outputs.workflow }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            plugin:
+              - 'myna-sync-plugin/**'
+            server:
+              - 'myna-sync-server/**'
+            workflow:
+              - '.github/workflows/ci.yml'
+
+  server-ci:
+    needs: changes
+    if: >-
+      needs.changes.outputs.server == 'true' ||
+      needs.changes.outputs.workflow == 'true' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: myna-sync-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: myna-sync-server/go.mod
+          cache-dependency-path: myna-sync-server/go.sum
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test (with race detector)
+        run: go test -race ./...
+      - name: Build default binary
+        run: go build -o /dev/null .
+      - name: Build localonly binary
+        run: go build -tags localonly -o /dev/null .
+
+  plugin-ci:
+    needs: changes
+    if: >-
+      needs.changes.outputs.plugin == 'true' ||
+      needs.changes.outputs.workflow == 'true' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: myna-sync-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: myna-sync-plugin/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint (Biome)
+        run: npm run lint
+      - name: Typecheck and production build
+        run: npm run build
+      - name: Unit tests (Mocha)
+        run: npm test
+
+  e2e:
+    needs: changes
+    if: >-
+      needs.changes.outputs.plugin == 'true' ||
+      needs.changes.outputs.server == 'true' ||
+      needs.changes.outputs.workflow == 'true' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: myna-sync-plugin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: myna-sync-plugin/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: myna-sync-server/go.mod
+          cache-dependency-path: myna-sync-server/go.sum
+      - name: Cache Obsidian & Chromedriver
+        uses: actions/cache@v4
+        with:
+          path: myna-sync-plugin/.obsidian-cache
+          key: obsidian-${{ runner.os }}-${{ hashFiles('myna-sync-plugin/package-lock.json') }}
+          restore-keys: |
+            obsidian-${{ runner.os }}-
+      - name: Install dependencies
+        run: npm ci
+      - name: Build plugin
+        run: npm run build
+      - name: Typecheck E2E specs
+        run: npx tsc -p tsconfig.e2e.json --noEmit --skipLibCheck
+      - name: Run Obsidian E2E tests
+        run: xvfb-run -a npx wdio run wdio.conf.mts
+
+  ci-gate:
+    needs: [server-ci, plugin-ci, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        run: |
+          for result in \
+            "${{ needs.server-ci.result }}" \
+            "${{ needs.plugin-ci.result }}" \
+            "${{ needs.e2e.result }}"; do
+            if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+              echo "CI gate failed: job result was '$result'"
+              exit 1
+            fi
+          done
