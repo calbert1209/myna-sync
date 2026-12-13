@@ -1183,38 +1183,89 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         });
     });
 
-    new Setting(advDiv)
-      .setName(t("setting_syncdirection"))
-      .setDesc(stringToFragment(t("setting_syncdirection_desc")))
-      .addDropdown((dropdown) => {
-        dropdown.addOption(
-          "bidirectional",
-          t("setting_syncdirection_bidirectional_desc")
-        );
-        dropdown.addOption(
-          "incremental_push_only",
-          t("setting_syncdirection_incremental_push_only_desc")
-        );
-        dropdown.addOption(
-          "incremental_pull_only",
-          t("setting_syncdirection_incremental_pull_only_desc")
-        );
-        dropdown.addOption(
-          "incremental_push_and_delete_only",
-          t("setting_syncdirection_incremental_push_and_delete_only_desc")
-        );
-        dropdown.addOption(
-          "incremental_pull_and_delete_only",
-          t("setting_syncdirection_incremental_pull_and_delete_only_desc")
-        );
+    const getSyncDirectionHint = (
+      mode: SyncDirectionType
+    ): { text: string; destructive: boolean } => {
+      switch (mode) {
+        case "incremental_push_only":
+          return {
+            text: "Uploads new and modified local files to remote. Remote files are never deleted.",
+            destructive: false,
+          };
+        case "incremental_pull_only":
+          return {
+            text: "Downloads new and modified remote files to this device. Local files are never deleted.",
+            destructive: false,
+          };
+        case "incremental_push_and_delete_only":
+          return {
+            text: "Warning (destructive mirror): Uploads local changes and deletes remote files that no longer exist locally.",
+            destructive: true,
+          };
+        case "incremental_pull_and_delete_only":
+          return {
+            text: "Warning (destructive mirror): Downloads remote changes and deletes local files that no longer exist remotely.",
+            destructive: true,
+          };
+        default:
+          return {
+            text: "Changes and deletions on either side sync to the other.",
+            destructive: false,
+          };
+      }
+    };
 
-        dropdown
-          .setValue(this.plugin.settings.syncDirection ?? "bidirectional")
-          .onChange(async (val) => {
-            this.plugin.settings.syncDirection = val as SyncDirectionType;
-            await this.plugin.saveSettings();
-          });
+    const syncDirectionSetting = new Setting(advDiv).setName(
+      t("setting_syncdirection")
+    );
+    const syncDirectionDescRoot = syncDirectionSetting.descEl ?? advDiv;
+    syncDirectionDescRoot.createEl("div", {
+      cls: "myna-sync-direction-summary",
+      text: t("setting_syncdirection_desc"),
+    });
+    const syncDirectionHintEl = syncDirectionDescRoot.createEl("div", {
+      cls: "myna-sync-direction-hint",
+    });
+    const updateSyncDirectionHint = (mode: SyncDirectionType) => {
+      const hint = getSyncDirectionHint(mode);
+      syncDirectionHintEl.className = `myna-sync-direction-hint${
+        hint.destructive ? " is-destructive" : ""
+      }`;
+      syncDirectionHintEl.setText(hint.text);
+    };
+    const currentSyncDirection =
+      this.plugin.settings.syncDirection ?? "bidirectional";
+    updateSyncDirectionHint(currentSyncDirection);
+
+    syncDirectionSetting.addDropdown((dropdown) => {
+      dropdown.addOption(
+        "bidirectional",
+        t("setting_syncdirection_bidirectional_desc")
+      );
+      dropdown.addOption(
+        "incremental_push_only",
+        t("setting_syncdirection_incremental_push_only_desc")
+      );
+      dropdown.addOption(
+        "incremental_push_and_delete_only",
+        t("setting_syncdirection_incremental_push_and_delete_only_desc")
+      );
+      dropdown.addOption(
+        "incremental_pull_only",
+        t("setting_syncdirection_incremental_pull_only_desc")
+      );
+      dropdown.addOption(
+        "incremental_pull_and_delete_only",
+        t("setting_syncdirection_incremental_pull_and_delete_only_desc")
+      );
+
+      dropdown.setValue(currentSyncDirection).onChange(async (val) => {
+        const nextMode = val as SyncDirectionType;
+        this.plugin.settings.syncDirection = nextMode;
+        updateSyncDirectionHint(nextMode);
+        await this.plugin.saveSettings();
       });
+    });
 
     if (Platform.isMobile) {
       new Setting(advDiv)

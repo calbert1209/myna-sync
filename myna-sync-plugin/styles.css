@@ -102,3 +102,14 @@
   background: var(--background-modifier-hover);
   color: var(--text-muted);
 }
+
+.myna-sync-direction-hint {
+  margin-top: 4px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.myna-sync-direction-hint.is-destructive {
+  color: var(--text-warning, var(--color-orange));
+  font-weight: 500;
+}

@@ -1332,4 +1332,36 @@ describe("settings UI and vault management", () => {
     assert.equal(protectSettings[0].sliders[0].sliderEl.step, "any");
     assert.equal(harness.plugin.settings.protectModifyPercentage, 12.5);
   });
+
+  it("should render Sync Direction with human presets and preserve exact SyncDirectionType enum values", async () => {
+    const harness = createHarness();
+    const tab = new settingsModule.MynaSyncSettingTab(
+      harness.app as any,
+      harness.plugin as any
+    );
+    tab.display();
+
+    const dirSetting = findSetting("Sync Direction");
+    assert.equal(dirSetting.name, "Sync Direction");
+    assert.equal(dirSetting.name.toLowerCase().includes("experimental"), false);
+    const dropdown = dirSetting.dropdowns[0];
+    assert.ok(dropdown);
+    assert.deepEqual(
+      dropdown.options.map((o) => o.value),
+      [
+        "bidirectional",
+        "incremental_push_only",
+        "incremental_push_and_delete_only",
+        "incremental_pull_only",
+        "incremental_pull_and_delete_only",
+      ]
+    );
+    assert.equal(dropdown.options[0].label, "Two-way sync (default)");
+
+    await dropdown.triggerChange("incremental_push_and_delete_only");
+    assert.equal(
+      harness.plugin.settings.syncDirection,
+      "incremental_push_and_delete_only"
+    );
+  });
 });
