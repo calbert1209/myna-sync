@@ -154,4 +154,66 @@ describe("MynaSyncPlugin auto-sync scheduling", () => {
     assert.equal(spy.activeTimers.size, 1);
     assert.deepEqual(spy.setCalls, [300_000, 60_000]);
   });
+
+  it("setStatusBarVisible toggles live without leaking 30s intervals or duplicate elements", () => {
+    const spy = installTimerSpy();
+    const plugin = createTestPlugin();
+    let syncManualCalls = 0;
+    plugin.syncRun = async (source) => {
+      if (source === "manual") {
+        syncManualCalls++;
+      }
+    };
+    plugin.registerInterval = (id: number) => id;
+
+    let createdCount = 0;
+    let removedCount = 0;
+    const classes: string[] = [];
+    const listeners: Record<string, Array<() => void>> = {};
+
+    (
+      plugin as unknown as { addStatusBarItem: () => unknown }
+    ).addStatusBarItem = () => {
+      createdCount++;
+      return {
+        addClass: (cls: string) => {
+          classes.push(cls);
+        },
+        addEventListener: (ev: string, cb: () => void) => {
+          listeners[ev] = listeners[ev] ?? [];
+          listeners[ev].push(cb);
+        },
+        createEl: () => ({
+          setAttribute: () => {},
+          setText: () => {},
+        }),
+        remove: () => {
+          removedCount++;
+        },
+      };
+    };
+
+    plugin.setStatusBarVisible(true);
+    assert.equal(createdCount, 1);
+    assert.equal(spy.activeTimers.size, 1);
+    assert.ok(classes.includes("mod-clickable"));
+
+    // Simulate click
+    for (const cb of listeners.click ?? []) {
+      cb();
+    }
+    assert.equal(syncManualCalls, 1);
+
+    // Repeated toggles off/on must not leak timers or duplicate items
+    plugin.setStatusBarVisible(false);
+    assert.equal(removedCount, 1);
+    assert.equal(spy.activeTimers.size, 0);
+    assert.equal(plugin.statusBarElement, undefined);
+
+    plugin.setStatusBarVisible(true);
+    plugin.setStatusBarVisible(false);
+    plugin.setStatusBarVisible(true);
+    assert.equal(spy.activeTimers.size, 1);
+    assert.equal(spy.getMaxConcurrent(), 1);
+  });
 });

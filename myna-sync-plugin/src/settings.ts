@@ -27,8 +27,6 @@ import {
   type InternalDBs,
   clearAllPrevSyncRecordByVault,
   destroyDBs,
-  upsertLastFailedSyncTimeByVault,
-  upsertLastSuccessSyncTimeByVault,
 } from "./localdb";
 import { changeMobileStatusBar, stringToFragment } from "./misc";
 
@@ -43,6 +41,7 @@ export interface MynaSyncPluginLike extends Plugin {
   saveSettings(): Promise<void>;
   syncRun(triggerSource?: SyncTriggerSourceType): Promise<void>;
   rescheduleAutoSync(intervalMs: number): void;
+  setStatusBarVisible?(visible: boolean): void;
   updateLastSyncMsg(
     s: SyncTriggerSourceType | undefined,
     syncStatus: "not_syncing" | "syncing",
@@ -925,29 +924,8 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             .onChange(async (val) => {
               this.plugin.settings.enableStatusBarInfo = val;
               await this.plugin.saveSettings();
-              new Notice(t("settings_enablestatusbar_reloadrequired_notice"));
+              this.plugin.setStatusBarVisible?.(val);
             });
-        });
-
-      new Setting(basicDiv)
-        .setName(t("settings_resetstatusbar_time"))
-        .setDesc(t("settings_resetstatusbar_time_desc"))
-        .addButton((button) => {
-          button.setButtonText(t("settings_resetstatusbar_button"));
-          button.onClick(async () => {
-            await upsertLastSuccessSyncTimeByVault(
-              this.plugin.db,
-              this.plugin.vaultRandomID,
-              -1
-            );
-            await upsertLastFailedSyncTimeByVault(
-              this.plugin.db,
-              this.plugin.vaultRandomID,
-              -1
-            );
-            this.plugin.updateLastSyncMsg(undefined, "not_syncing", null, null);
-            new Notice(t("settings_resetstatusbar_notice"));
-          });
         });
     }
 

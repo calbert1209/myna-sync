@@ -121,7 +121,9 @@ export class MynaSyncPlugin extends Plugin {
   settings!: MynaSyncPluginSettings;
   db!: InternalDBs;
   isSyncing!: boolean;
-  statusBarElement!: HTMLSpanElement;
+  statusBarItem?: HTMLElement;
+  statusBarElement?: HTMLSpanElement;
+  private statusBarIntervalID?: number;
   currLogLevel!: string;
   currSyncMsg?: string;
   syncRibbon?: HTMLElement;
@@ -521,37 +523,7 @@ export class MynaSyncPlugin extends Plugin {
     this.enableMobileStatusBarIfSet();
 
     // Create Status Bar Item
-    if (
-      (!Platform.isMobile ||
-        (Platform.isMobile && this.settings.enableMobileStatusBar)) &&
-      this.settings.enableStatusBarInfo === true
-    ) {
-      const statusBarItem = this.addStatusBarItem();
-      this.statusBarElement = statusBarItem.createEl("span");
-      this.statusBarElement.setAttribute("data-tooltip-position", "top");
-
-      if (!this.isSyncing) {
-        this.updateLastSyncMsg(
-          undefined,
-          "not_syncing",
-          await getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
-          await getLastFailedSyncTimeByVault(this.db, this.vaultRandomID)
-        );
-      }
-      // update statusbar text every 30 seconds
-      this.registerInterval(
-        window.setInterval(async () => {
-          if (!this.isSyncing) {
-            this.updateLastSyncMsg(
-              undefined,
-              "not_syncing",
-              await getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
-              await getLastFailedSyncTimeByVault(this.db, this.vaultRandomID)
-            );
-          }
-        }, 1000 * 30)
-      );
-    }
+    this.setStatusBarVisible(this.settings.enableStatusBarInfo === true);
 
     this.addCommand({
       id: "start-sync",
@@ -890,6 +862,73 @@ export class MynaSyncPlugin extends Plugin {
         })
       );
     });
+  }
+
+  /**
+   * Show or hide the status bar indicator immediately without reloading,
+   * managing its click handler and 30s refresh interval without leaks.
+   */
+  setStatusBarVisible(visible: boolean): void {
+    const canShowOnPlatform =
+      !Platform.isMobile ||
+      (Platform.isMobile && Boolean(this.settings.enableMobileStatusBar));
+
+    if (!visible || !canShowOnPlatform) {
+      if (this.statusBarIntervalID !== undefined) {
+        window.clearInterval(this.statusBarIntervalID);
+        this.statusBarIntervalID = undefined;
+      }
+      if (this.statusBarItem !== undefined) {
+        this.statusBarItem.remove();
+        this.statusBarItem = undefined;
+      }
+      this.statusBarElement = undefined;
+      return;
+    }
+
+    if (this.statusBarItem === undefined) {
+      const statusBarItem = this.addStatusBarItem();
+      statusBarItem.addClass("mod-clickable");
+      statusBarItem.addClass("myna-sync-status-bar-item");
+      statusBarItem.addEventListener("click", () => {
+        void this.syncRun("manual");
+      });
+      const span = statusBarItem.createEl("span");
+      span.setAttribute("data-tooltip-position", "top");
+      this.statusBarItem = statusBarItem;
+      this.statusBarElement = span;
+    }
+
+    if (!this.isSyncing && this.db) {
+      void Promise.all([
+        getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
+        getLastFailedSyncTimeByVault(this.db, this.vaultRandomID),
+      ]).then(([lastSuccess, lastFailed]) => {
+        if (!this.isSyncing && this.statusBarElement !== undefined) {
+          this.updateLastSyncMsg(
+            undefined,
+            "not_syncing",
+            lastSuccess,
+            lastFailed
+          );
+        }
+      });
+    }
+
+    if (this.statusBarIntervalID === undefined) {
+      const id = window.setInterval(async () => {
+        if (!this.isSyncing && this.db) {
+          this.updateLastSyncMsg(
+            undefined,
+            "not_syncing",
+            await getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
+            await getLastFailedSyncTimeByVault(this.db, this.vaultRandomID)
+          );
+        }
+      }, 1000 * 30);
+      this.statusBarIntervalID = id;
+      this.registerInterval(id);
+    }
   }
 
   setCurrSyncMsg(
