@@ -211,19 +211,9 @@ export class MynaSyncPlugin extends Plugin {
 
         case 1:
           if (this.settings.currLogLevel === "info") {
-            getNotice(
-              s,
-              t("syncrun_shortstep1", {
-                serviceType: this.settings.serviceType,
-              })
-            );
+            getNotice(s, t("syncrun_shortstep1"));
           } else {
-            getNotice(
-              s,
-              t("syncrun_step1", {
-                serviceType: this.settings.serviceType,
-              })
-            );
+            getNotice(s, t("syncrun_step1"));
           }
           break;
 
@@ -872,6 +862,9 @@ export class MynaSyncPlugin extends Plugin {
       };
       this.registerEvent(
         this.app.workspace.on("file-menu", (menu, file) => {
+          if (this.settings.currLogLevel !== "debug") {
+            return;
+          }
           if (file instanceof TFolder) {
             // folder not supported yet
             return;
