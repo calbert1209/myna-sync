@@ -74,10 +74,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-          cache-dependency-path: myna-sync-plugin/package-lock.json
       - name: Install dependencies
-        run: npm ci
+        run: npm install
       - name: Lint (Biome)
         run: npm run lint
       - name: Typecheck and production build
@@ -101,8 +99,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-          cache-dependency-path: myna-sync-plugin/package-lock.json
       - uses: actions/setup-go@v5
         with:
           go-version-file: myna-sync-server/go.mod
@@ -111,11 +107,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: myna-sync-plugin/.obsidian-cache
-          key: obsidian-${{ runner.os }}-${{ hashFiles('myna-sync-plugin/package-lock.json') }}
+          key: obsidian-${{ runner.os }}-${{ hashFiles('myna-sync-plugin/package.json') }}
           restore-keys: |
             obsidian-${{ runner.os }}-
       - name: Install dependencies
-        run: npm ci
+        run: npm install
       - name: Build plugin
         run: npm run build
       - name: Typecheck E2E specs
