@@ -40,6 +40,10 @@ import {
   upsertPluginVersionByVault,
 } from "./localdb";
 import { changeMobileStatusBar } from "./misc";
+import {
+  type NetworkConnectionLike,
+  shouldSkipSyncForPauseOrMetered,
+} from "./networkGuard";
 import { DEFAULT_PROFILER_CONFIG, Profiler } from "./profiler";
 import {
   MynaSyncSettingTab,
@@ -71,6 +75,8 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   ignorePaths: [],
   onlyAllowPaths: [],
   pathFilterSyntax: "glob",
+  syncPaused: false,
+  pauseOnMeteredNetwork: false,
   enableStatusBarInfo: true,
   deleteToWhere: "system",
   conflictAction: "keep_both",
@@ -150,6 +156,31 @@ export class MynaSyncPlugin extends Plugin {
     triggerSource: SyncTriggerSourceType = "manual",
     options?: { bypassModifyProtection?: boolean }
   ) {
+    const conn =
+      typeof navigator !== "undefined"
+        ? (navigator as unknown as { connection?: NetworkConnectionLike })
+            .connection
+        : undefined;
+    const skipDecision = shouldSkipSyncForPauseOrMetered(
+      triggerSource,
+      this.settings.syncPaused === true,
+      this.settings.pauseOnMeteredNetwork === true,
+      conn
+    );
+    if (skipDecision.skip) {
+      if (skipDecision.reason === "paused") {
+        this.updatePausedIndicators();
+      } else if (skipDecision.reason === "metered") {
+        const msg = `Auto-sync skipped on metered/cellular network${
+          skipDecision.detail ? ` (${skipDecision.detail})` : ""
+        }`;
+        if (this.statusBarElement !== undefined) {
+          this.statusBarElement.setAttribute("aria-label", msg);
+        }
+      }
+      return;
+    }
+
     let profiler: Profiler | undefined = undefined;
     if (this.settings.profiler?.enable ?? false) {
       profiler = new Profiler(
@@ -344,7 +375,10 @@ export class MynaSyncPlugin extends Plugin {
         // last step
         if (this.syncRibbon !== undefined) {
           setIcon(this.syncRibbon, iconNameSyncWait);
-          const originLabel = `${this.manifest.name}`;
+          const originLabel =
+            this.settings.syncPaused === true
+              ? "Sync paused"
+              : `${this.manifest.name}`;
           this.syncRibbon.setAttribute("aria-label", originLabel);
         }
       }
@@ -593,6 +627,7 @@ export class MynaSyncPlugin extends Plugin {
 
     // Create Status Bar Item
     this.setStatusBarVisible(this.settings.enableStatusBarInfo === true);
+    this.updatePausedIndicators();
 
     this.addCommand({
       id: "start-sync",
@@ -618,6 +653,15 @@ export class MynaSyncPlugin extends Plugin {
       icon: iconNameLogs,
       callback: () => {
         this.openSyncActivityModal();
+      },
+    });
+
+    this.addCommand({
+      id: "toggle-pause-auto-sync",
+      name: "Pause / Resume auto-sync",
+      icon: iconNameSyncWait,
+      callback: async () => {
+        await this.toggleSyncPaused();
       },
     });
 
@@ -718,6 +762,12 @@ export class MynaSyncPlugin extends Plugin {
       this.settings.encryptionMethod = "openssl-base64";
     }
 
+    if (this.settings.syncPaused === undefined) {
+      this.settings.syncPaused = false;
+    }
+    if (this.settings.pauseOnMeteredNetwork === undefined) {
+      this.settings.pauseOnMeteredNetwork = false;
+    }
     if (this.settings.profiler === undefined) {
       this.settings.profiler = cloneDeep(DEFAULT_PROFILER_CONFIG);
     }
@@ -932,6 +982,18 @@ export class MynaSyncPlugin extends Plugin {
               this.openSyncActivityModal();
             })
         );
+        menu.addItem((item) =>
+          item
+            .setTitle(
+              this.settings.syncPaused === true
+                ? "Resume Auto-Sync"
+                : "Pause Auto-Sync"
+            )
+            .setIcon(iconNameSyncWait)
+            .onClick(() => {
+              void this.toggleSyncPaused();
+            })
+        );
         menu.showAtMouseEvent(evt);
       });
       const span = statusBarItem.createEl("span");
@@ -1073,8 +1135,58 @@ export class MynaSyncPlugin extends Plugin {
       // TODO: no idea what happened.
     }
 
+    if (syncStatus !== "syncing" && this.settings.syncPaused === true) {
+      lastSyncMsg = "Sync paused";
+      lastSyncLabelMsg =
+        "Sync paused (auto-sync disabled; click to sync manually)";
+    }
+
     this.statusBarElement.setText(lastSyncMsg);
     this.statusBarElement.setAttribute("aria-label", lastSyncLabelMsg);
+  }
+
+  updatePausedIndicators() {
+    const isPaused = this.settings?.syncPaused === true;
+    if (this.syncRibbon !== undefined) {
+      this.syncRibbon.setAttribute(
+        "aria-label",
+        isPaused ? "Sync paused" : `${this.manifest.name}`
+      );
+    }
+    if (this.statusBarElement !== undefined && !this.isSyncing) {
+      if (isPaused) {
+        this.statusBarElement.setText("Sync paused");
+        this.statusBarElement.setAttribute(
+          "aria-label",
+          "Sync paused (auto-sync disabled; click to sync manually)"
+        );
+      } else if (this.db) {
+        void Promise.all([
+          getLastSuccessSyncTimeByVault(this.db, this.vaultRandomID),
+          getLastFailedSyncTimeByVault(this.db, this.vaultRandomID),
+        ]).then(([lastSuccess, lastFailed]) => {
+          if (!this.isSyncing) {
+            this.updateLastSyncMsg(
+              undefined,
+              "not_syncing",
+              lastSuccess,
+              lastFailed
+            );
+          }
+        });
+      }
+    }
+  }
+
+  async toggleSyncPaused() {
+    this.settings.syncPaused = !(this.settings.syncPaused === true);
+    await this.saveSettings();
+    this.updatePausedIndicators();
+    new Notice(
+      this.settings.syncPaused
+        ? "Auto-sync paused. Manual sync remains available."
+        : "Auto-sync resumed."
+    );
   }
 
   /**

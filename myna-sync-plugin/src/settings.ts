@@ -31,6 +31,7 @@ import {
   destroyDBs,
 } from "./localdb";
 import { changeMobileStatusBar, stringToFragment } from "./misc";
+import { isNetworkInformationSupported } from "./networkGuard";
 import { validatePathPatterns } from "./pathFilter";
 import { checkIsSkipItemOrNotByName } from "./sync";
 
@@ -984,6 +985,24 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           });
       });
+
+    const meteredBaseDesc =
+      "Skip automatic background syncs when on a cellular connection or when Data Saver is enabled.";
+    const meteredPlatformNote = isNetworkInformationSupported()
+      ? ""
+      : " (Note: this platform does not report network type via navigator.connection; auto-sync will not be blocked.)";
+
+    new Setting(basicDiv)
+      .setName("Pause auto-sync on metered/cellular networks")
+      .setDesc(meteredBaseDesc + meteredPlatformNote)
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.pauseOnMeteredNetwork === true)
+          .onChange(async (val) => {
+            this.plugin.settings.pauseOnMeteredNetwork = val;
+            await this.plugin.saveSettings();
+          })
+      );
 
     // custom status bar items is not supported on mobile
     if (!Platform.isMobileApp) {
