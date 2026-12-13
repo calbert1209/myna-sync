@@ -70,6 +70,19 @@ export const exportVaultSyncPlansToFiles = async (
   console.info("finish exporting sync plans");
 };
 
+export const exportSingleSyncPlanToFile = async (
+  vault: Vault,
+  plan: SyncPlanType
+) => {
+  await mkdirpInVault(DEFAULT_DEBUG_FOLDER, vault);
+  const ts = Date.now();
+  const md = "```json\n" + JSON.stringify(plan, null, 2) + "\n```\n";
+  const filePath = `${DEFAULT_DEBUG_FOLDER}${DEFAULT_SYNC_PLANS_HISTORY_FILE_PREFIX}${ts}.md`;
+  await vault.create(filePath, md, {
+    mtime: ts,
+  });
+};
+
 export const exportVaultProfilerResultsToFiles = async (
   db: InternalDBs,
   vault: Vault,

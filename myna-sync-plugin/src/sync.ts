@@ -1850,6 +1850,7 @@ export async function syncer(
   let serverMaxFileBytes: number | undefined;
   const skippedTooLargeFiles: string[] = [];
   const skippedIncompatiblePaths: SkippedIncompatiblePath[] = [];
+  let syncPlan: SyncPlanType | undefined;
 
   try {
     await notifyFunc?.(triggerSource, step);
@@ -1997,15 +1998,18 @@ export async function syncer(
     }
     console.debug(`mixedEntityMappings:`);
     console.debug(mixedEntityMappings); // for debugging
+    syncPlan = mixedEntityMappings;
     profiler?.insert("finish building full sync plan");
 
-    await insertSyncPlanRecordByVault(
-      db,
-      mixedEntityMappings,
-      vaultRandomID,
-      settings.serviceType
-    );
-    profiler?.insert("finish writing sync plan");
+    if (triggerSource !== "dry") {
+      await insertSyncPlanRecordByVault(
+        db,
+        mixedEntityMappings,
+        vaultRandomID,
+        settings.serviceType
+      );
+      profiler?.insert("finish writing sync plan");
+    }
     profiler?.insert(`finish step${step} (make plan)`);
 
     // The operations above are almost read only and kind of safe.
@@ -2070,5 +2074,7 @@ export async function syncer(
     skippedTooLargeFiles,
     skippedIncompatiblePaths,
     serverMaxFileMB,
+    syncPlan,
+    everythingOk,
   };
 }

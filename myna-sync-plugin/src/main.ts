@@ -21,7 +21,7 @@ import {
   sanitizeSettingsForSave,
 } from "./configPersist";
 import { translateCryptoError } from "./cryptoErrors";
-import { exportVaultSyncPlansToFiles } from "./debugMode";
+import { exportSingleSyncPlanToFile } from "./debugMode";
 import { FakeFsEncrypt } from "./fsEncrypt";
 import { getClient } from "./fsGetter";
 import { FakeFsLocal } from "./fsLocal";
@@ -46,6 +46,7 @@ import {
   SyncCryptoErrorModal,
 } from "./settings";
 import { ProtectModifyAbortError, syncer } from "./sync";
+import { SyncPreviewModal } from "./syncPreviewModal";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   remote: DEFAULT_REMOTE_CONFIG,
@@ -350,11 +351,14 @@ export class MynaSyncPlugin extends Plugin {
       if (step === 1) {
         // change status to "syncing..." on statusbar
         this.updateLastSyncMsg(s, "syncing", -1, -1);
+      } else if (s === "dry" && step === 8) {
+        // Dry run must not mutate lastSuccessSyncMillis or lastFailedSyncMillis in localdb.
+        this.updateLastSyncMsg(s, "not_syncing", null, null);
       } else if (step === 8 && everythingOk) {
         const ts = Date.now();
         await upsertLastSuccessSyncTimeByVault(this.db, this.vaultRandomID, ts);
         this.updateLastSyncMsg(s, "not_syncing", ts, null); // hack: 'not_syncing'
-      } else if (!everythingOk) {
+      } else if (s !== "dry" && !everythingOk) {
         const ts = Date.now();
         await upsertLastFailedSyncTimeByVault(this.db, this.vaultRandomID, ts);
         this.updateLastSyncMsg(s, "not_syncing", null, ts);
@@ -471,6 +475,23 @@ export class MynaSyncPlugin extends Plugin {
 
     fsEncrypt.closeResources();
     (profiler as Profiler | undefined)?.clear();
+
+    if (
+      triggerSource === "dry" &&
+      syncRes.everythingOk &&
+      syncRes.syncPlan !== undefined
+    ) {
+      const computedPlan = syncRes.syncPlan;
+      new SyncPreviewModal(this.app, computedPlan, {
+        onSyncNow: () => {
+          void this.syncRun("manual");
+        },
+        onExportJson: async () => {
+          await exportSingleSyncPlanToFile(this.app.vault, computedPlan);
+          new Notice(t("settings_syncplans_notice"));
+        },
+      }).open();
+    }
   }
 
   async onload() {
@@ -556,70 +577,6 @@ export class MynaSyncPlugin extends Plugin {
       icon: iconNameSyncWait,
       callback: async () => {
         this.syncRun("dry");
-      },
-    });
-
-    this.addCommand({
-      id: "export-sync-plans-1-only-change",
-      name: t("command_exportsyncplans_1_only_change"),
-      icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          1,
-          true
-        );
-        new Notice(t("settings_syncplans_notice"));
-      },
-    });
-
-    this.addCommand({
-      id: "export-sync-plans-1",
-      name: t("command_exportsyncplans_1"),
-      icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          1,
-          false
-        );
-        new Notice(t("settings_syncplans_notice"));
-      },
-    });
-
-    this.addCommand({
-      id: "export-sync-plans-5",
-      name: t("command_exportsyncplans_5"),
-      icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          5,
-          false
-        );
-        new Notice(t("settings_syncplans_notice"));
-      },
-    });
-
-    this.addCommand({
-      id: "export-sync-plans-all",
-      name: t("command_exportsyncplans_all"),
-      icon: iconNameLogs,
-      callback: async () => {
-        await exportVaultSyncPlansToFiles(
-          this.db,
-          this.app.vault,
-          this.vaultRandomID,
-          -1,
-          false
-        );
-        new Notice(t("settings_syncplans_notice"));
       },
     });
 

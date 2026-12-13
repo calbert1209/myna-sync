@@ -20,6 +20,7 @@ import {
 } from "./baseTypes";
 import { resolveRuntimeSecrets } from "./configPersist";
 import type { TranslatedCryptoError } from "./cryptoErrors";
+import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { getClient } from "./fsGetter";
 import { FakeFsRemote, MEBIBYTE, classifyConnectionError } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
@@ -1325,6 +1326,25 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             this.plugin.vaultRandomID
           );
           new Notice(t("settings_delprevsync_notice"));
+        });
+      });
+
+    new Setting(debugDiv)
+      .setName("Export sync plans (latest 1)")
+      .setDesc(
+        "Export the most recent sync plan changes to a Markdown file in the debug folder."
+      )
+      .addButton((button) => {
+        button.setButtonText("Export");
+        button.onClick(async () => {
+          await exportVaultSyncPlansToFiles(
+            this.plugin.db,
+            this.app.vault,
+            this.plugin.vaultRandomID,
+            1,
+            true
+          );
+          new Notice(t("settings_syncplans_notice"));
         });
       });
 
