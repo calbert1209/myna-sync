@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -79,12 +80,102 @@ func RunTokenMint(args []string, secret []byte, stdout io.Writer) error {
 	return err
 }
 
+// TokenInspectOutput represents the structured JSON output of `token inspect`.
+type TokenInspectOutput struct {
+	UserID          string `json:"userId"`
+	JTI             string `json:"jti"`
+	IssuedAt        string `json:"issuedAt"`
+	ExpiresAt       string `json:"expiresAt"`
+	Expired         bool   `json:"expired"`
+	MaxFileMB       int64  `json:"maxFileMB"`
+	SignatureValid  *bool  `json:"signatureValid,omitempty"`
+	SignatureStatus string `json:"signatureStatus"`
+}
+
+// RunTokenInspect implements the `token inspect` CLI subcommand.
+func RunTokenInspect(args []string, secret []byte, stdout io.Writer) error {
+	fs := flag.NewFlagSet("token inspect", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	tokenFlag := fs.String("token", "", "Bearer token string to inspect")
+	noVerify := fs.Bool("no-verify", false, "skip HMAC signature verification")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	tok := strings.TrimSpace(*tokenFlag)
+	if fs.NArg() > 1 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if fs.NArg() == 1 {
+		if tok != "" {
+			return errors.New("cannot specify both --token and a positional token argument")
+		}
+		tok = strings.TrimSpace(fs.Arg(0))
+	}
+	if tok == "" {
+		return errors.New("--token or positional token argument is required")
+	}
+	if stdout == nil {
+		return errors.New("stdout writer is required")
+	}
+
+	claims, signingInput, sig, err := ParseTokenUnverified(tok)
+	if err != nil {
+		return err
+	}
+
+	issuedAt := time.Unix(claims.Iat, 0).UTC().Format(time.RFC3339)
+	expiresAt := "never"
+	expired := false
+	if claims.Exp > 0 {
+		expiresAt = time.Unix(claims.Exp, 0).UTC().Format(time.RFC3339)
+		expired = time.Now().Unix() >= claims.Exp
+	}
+
+	var sigValidPtr *bool
+	sigStatus := "unverified"
+	if !*noVerify {
+		if len(secret) == 0 {
+			sigStatus = "unverified (MYNA_AUTH_SECRET not set)"
+		} else {
+			valid := hmac.Equal(sig, computeMAC(secret, signingInput))
+			sigValidPtr = &valid
+			if valid {
+				sigStatus = "valid"
+			} else {
+				sigStatus = "invalid"
+			}
+		}
+	}
+
+	out := TokenInspectOutput{
+		UserID:          claims.Sub,
+		JTI:             claims.Jti,
+		IssuedAt:        issuedAt,
+		ExpiresAt:       expiresAt,
+		Expired:         expired,
+		MaxFileMB:       claims.MaxFileMB,
+		SignatureValid:  sigValidPtr,
+		SignatureStatus: sigStatus,
+	}
+
+	encoded, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal inspect output: %w", err)
+	}
+	_, err = fmt.Fprintf(stdout, "%s\n", encoded)
+	return err
+}
+
 // RunTokenRevoke implements the `token revoke` CLI subcommand against RevokedListKey.
 func RunTokenRevoke(ctx context.Context, args []string, read ObjectReader, write ObjectWriter, stdout io.Writer) error {
 	fs := flag.NewFlagSet("token revoke", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
 	jti := fs.String("jti", "", "token ID (jti) to revoke")
+	tokenFlag := fs.String("token", "", "Bearer token string whose jti should be revoked")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -93,8 +184,19 @@ func RunTokenRevoke(ctx context.Context, args []string, read ObjectReader, write
 		return fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 	trimmedJTI := strings.TrimSpace(*jti)
+	trimmedToken := strings.TrimSpace(*tokenFlag)
+	if trimmedJTI != "" && trimmedToken != "" {
+		return errors.New("--jti and --token are mutually exclusive")
+	}
+	if trimmedToken != "" {
+		claims, _, _, err := ParseTokenUnverified(trimmedToken)
+		if err != nil {
+			return fmt.Errorf("parse --token: %w", err)
+		}
+		trimmedJTI = claims.Jti
+	}
 	if trimmedJTI == "" {
-		return errors.New("--jti is required")
+		return errors.New("either --jti or --token is required")
 	}
 	if read == nil || write == nil {
 		return errors.New("object reader and writer are required")

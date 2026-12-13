@@ -465,9 +465,111 @@ func TestRunTokenRevoke(t *testing.T) {
 		}
 	}
 
-	// Missing --jti fails.
+	// Missing --jti and --token fails.
 	stdout.Reset()
 	if err := RunTokenRevoke(ctx, []string{}, read, write, &stdout); err == nil {
-		t.Fatal("expected error when --jti missing")
+		t.Fatal("expected error when both --jti and --token are missing")
+	}
+
+	// Mutual exclusivity of --jti and --token.
+	stdout.Reset()
+	if err := RunTokenRevoke(ctx, []string{"--jti", "jti-1", "--token", "ms1.abc.def"}, read, write, &stdout); err == nil {
+		t.Fatal("expected error when both --jti and --token are provided")
+	}
+
+	// Revoke an expired token by --token without requiring MYNA_AUTH_SECRET.
+	secret := []byte("super-secret-signing-key-32bytes!!")
+	expiredTok, err := MintToken(secret, Claims{
+		Sub:       "bob",
+		Jti:       "jti-expired-tok",
+		Iat:       time.Now().Add(-2 * time.Hour).Unix(),
+		Exp:       time.Now().Add(-1 * time.Hour).Unix(),
+		MaxFileMB: 25,
+	})
+	if err != nil {
+		t.Fatalf("MintToken expired: %v", err)
+	}
+	stdout.Reset()
+	if err := RunTokenRevoke(ctx, []string{"--token", expiredTok}, read, write, &stdout); err != nil {
+		t.Fatalf("RunTokenRevoke --token failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "jti-expired-tok") {
+		t.Fatalf("expected confirmation mentioning jti-expired-tok, got %q", stdout.String())
+	}
+	if err := json.Unmarshal(store[RevokedListKey], &list); err != nil {
+		t.Fatalf("unmarshal stored revoked list: %v", err)
+	}
+	if len(list.Revoked) != 3 || list.Revoked[2].JTI != "jti-expired-tok" {
+		t.Fatalf("expected jti-expired-tok in revoked list, got %+v", list.Revoked)
+	}
+}
+
+func TestRunTokenInspect(t *testing.T) {
+	secret := []byte("super-secret-signing-key-32bytes!!")
+	otherSecret := []byte("different-secret-key-32bytes-long!")
+
+	tok, err := MintToken(secret, Claims{
+		Sub:       "alice",
+		Jti:       "jti-inspect-1",
+		Iat:       1700000000,
+		MaxFileMB: 50,
+	})
+	if err != nil {
+		t.Fatalf("MintToken: %v", err)
+	}
+
+	// Valid signature with --token.
+	var stdout bytes.Buffer
+	if err := RunTokenInspect([]string{"--token", tok}, secret, &stdout); err != nil {
+		t.Fatalf("RunTokenInspect valid failed: %v", err)
+	}
+	var out TokenInspectOutput
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal inspect output: %v", err)
+	}
+	if out.UserID != "alice" || out.JTI != "jti-inspect-1" || out.ExpiresAt != "never" || out.Expired || out.MaxFileMB != 50 {
+		t.Fatalf("unexpected inspect output: %+v", out)
+	}
+	if out.SignatureValid == nil || !*out.SignatureValid || out.SignatureStatus != "valid" {
+		t.Fatalf("expected valid signature status, got %+v", out)
+	}
+
+	// Invalid signature with wrong secret.
+	stdout.Reset()
+	if err := RunTokenInspect([]string{tok}, otherSecret, &stdout); err != nil {
+		t.Fatalf("RunTokenInspect wrong secret failed: %v", err)
+	}
+	out = TokenInspectOutput{}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal inspect output: %v", err)
+	}
+	if out.SignatureValid == nil || *out.SignatureValid || out.SignatureStatus != "invalid" {
+		t.Fatalf("expected invalid signature status, got %+v", out)
+	}
+
+	// Unset secret warns/marks unverified without failing.
+	stdout.Reset()
+	if err := RunTokenInspect([]string{tok}, nil, &stdout); err != nil {
+		t.Fatalf("RunTokenInspect unset secret failed: %v", err)
+	}
+	out = TokenInspectOutput{}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal inspect output: %v", err)
+	}
+	if out.SignatureValid != nil || !strings.Contains(out.SignatureStatus, "unverified") {
+		t.Fatalf("expected unverified signature status, got %+v", out)
+	}
+
+	// --no-verify skips verification even when secret is provided.
+	stdout.Reset()
+	if err := RunTokenInspect([]string{"--no-verify", tok}, otherSecret, &stdout); err != nil {
+		t.Fatalf("RunTokenInspect --no-verify failed: %v", err)
+	}
+	out = TokenInspectOutput{}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("unmarshal inspect output: %v", err)
+	}
+	if out.SignatureValid != nil || out.SignatureStatus != "unverified" {
+		t.Fatalf("expected unverified status with --no-verify, got %+v", out)
 	}
 }

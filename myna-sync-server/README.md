@@ -85,7 +85,7 @@ export MYNA_UPLOAD_SECRET="dev-upload-secret-change-me"
 go run .
 ```
 
-### Token Management (`token mint` / `token revoke`)
+### Token Management (`token mint` / `token inspect` / `token revoke`)
 Mint a Bearer token for a user (prints `<token>\n` to stdout):
 ```bash
 cd myna-sync-server
@@ -98,11 +98,20 @@ go run . token mint --user alice
 go run . token mint --user alice --max-file-mb 100 --ttl 720h
 ```
 
-Revoke a token by its `jti` claim (updates `_system/revoked.json` in the configured `STORAGE_BACKEND`):
+Inspect a token's claims (`userId`, `jti`, `issuedAt`, `expiresAt`, `maxFileMB`) and verify its HMAC signature (when `MYNA_AUTH_SECRET` is set; pass `--no-verify` to skip verification):
+```bash
+go run . token inspect --token <token>
+# or positional:
+go run . token inspect <token> --no-verify
+```
+
+Revoke a token by its `jti` claim or directly by `--token` (updates `_system/revoked.json` in the configured `STORAGE_BACKEND`):
 ```bash
 cd myna-sync-server
 export STORAGE_BACKEND=local
 export LOCAL_STORAGE_DIR=./data
+go run . token revoke --token <token>
+# or by jti:
 go run . token revoke --jti <token-id>
 ```
 *(With a built binary `./myna-sync-server`, replace `go run .` with `./myna-sync-server`.)*
