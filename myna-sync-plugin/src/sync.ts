@@ -1,12 +1,12 @@
 // biome-ignore lint/suspicious/noShadowRestrictedNames: <explanation>
 import AggregateError from "aggregate-error";
 import PQueue from "p-queue";
-import XRegExp from "xregexp";
 import type {
   ConflictActionType,
   Entity,
   MixedEntity,
   MynaSyncPluginSettings,
+  PathFilterSyntaxType,
   SUPPORTED_SERVICES_TYPE,
   SyncDirectionType,
   SyncTriggerSourceType,
@@ -47,6 +47,7 @@ import {
   findCaseCollisions,
   validateRemotePathForPlatform,
 } from "./pathCompat";
+import { compilePathPattern, matchesAnyCompiledPattern } from "./pathFilter";
 import type { Profiler } from "./profiler";
 
 const copyEntityAndFixTimeFormat = (
@@ -129,7 +130,8 @@ export const checkIsSkipItemOrNotByName = (
   syncUnderscoreItems: boolean,
   configDir: string,
   ignorePaths: string[],
-  onlyAllowPaths: string[]
+  onlyAllowPaths: string[],
+  pathFilterSyntax: PathFilterSyntaxType = "glob"
 ): IsSkipResult => {
   if (key === undefined) {
     throw Error(`checkIsSkipItemOrNotByName meets undefinded key!`);
@@ -141,13 +143,16 @@ export const checkIsSkipItemOrNotByName = (
   let isExplictlyAllowed = false;
   if (onlyAllowPaths !== undefined && onlyAllowPaths.length > 0) {
     for (const r of onlyAllowPaths) {
-      if (r.trim() === "") {
-        // ignore empty lines
+      const compiled = compilePathPattern(r, pathFilterSyntax);
+      if (compiled.isCommentOrEmpty) {
         continue;
       }
       enableAllowMode = true; // we really want to check the allow list
 
-      if (XRegExp(r, "A").test(key)) {
+      if (
+        compiled.regex !== undefined &&
+        matchesAnyCompiledPattern(key, [compiled.regex])
+      ) {
         isExplictlyAllowed = true;
       }
     }
@@ -165,11 +170,11 @@ export const checkIsSkipItemOrNotByName = (
   let isExplictlyIgnored = false;
   if (ignorePaths !== undefined && ignorePaths.length > 0) {
     for (const r of ignorePaths) {
-      if (r.trim() === "") {
-        // ignore empty lines
+      const compiled = compilePathPattern(r, pathFilterSyntax);
+      if (compiled.isCommentOrEmpty || compiled.regex === undefined) {
         continue;
       }
-      if (XRegExp(r, "A").test(key)) {
+      if (matchesAnyCompiledPattern(key, [compiled.regex])) {
         if (finalIsIgnored === undefined) {
           isExplictlyIgnored = true;
           finalIsIgnored = true;
@@ -317,7 +322,8 @@ const ensembleMixedEnties = async (
   fsEncrypt: FakeFsEncrypt,
   serviceType: SUPPORTED_SERVICES_TYPE,
 
-  profiler: Profiler | undefined
+  profiler: Profiler | undefined,
+  pathFilterSyntax: PathFilterSyntaxType = "glob"
 ): Promise<SyncPlanType> => {
   profiler?.addIndent();
   profiler?.insert("ensembleMixedEnties: enter");
@@ -343,7 +349,8 @@ const ensembleMixedEnties = async (
       syncUnderscoreItems,
       configDir,
       ignorePaths,
-      onlyAllowPaths
+      onlyAllowPaths,
+      pathFilterSyntax
     );
     skipOrNotResults[key] = skipOrNot;
     if (skipOrNot.finalIsIgnored && !key.startsWith(configDir)) {
@@ -380,7 +387,8 @@ const ensembleMixedEnties = async (
           syncUnderscoreItems,
           configDir,
           ignorePaths,
-          onlyAllowPaths
+          onlyAllowPaths,
+          pathFilterSyntax
         );
         skipOrNotResults[key] = skipOrNot;
       }
@@ -415,7 +423,8 @@ const ensembleMixedEnties = async (
         syncUnderscoreItems,
         configDir,
         ignorePaths,
-        onlyAllowPaths
+        onlyAllowPaths,
+        pathFilterSyntax
       );
       skipOrNotResults[key] = skipOrNot;
     }
@@ -2024,7 +2033,8 @@ export async function syncer(
       settings.onlyAllowPaths ?? [],
       fsEncrypt,
       settings.serviceType,
-      profiler
+      profiler,
+      settings.pathFilterSyntax ?? "glob"
     );
     profiler?.insert(`finish step${step} (build partial mixedEntity)`);
 

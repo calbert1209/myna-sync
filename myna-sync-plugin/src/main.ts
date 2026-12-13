@@ -70,6 +70,7 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   skipSizeLargerThan: -1,
   ignorePaths: [],
   onlyAllowPaths: [],
+  pathFilterSyntax: "glob",
   enableStatusBarInfo: true,
   deleteToWhere: "system",
   conflictAction: "keep_both",
@@ -645,11 +646,18 @@ export class MynaSyncPlugin extends Plugin {
   }
 
   async loadSettings() {
-    this.settings = Object.assign(
-      {},
-      cloneDeep(DEFAULT_SETTINGS),
-      await this.loadData()
-    );
+    const rawData = (await this.loadData()) as Record<string, unknown> | null;
+    this.settings = Object.assign({}, cloneDeep(DEFAULT_SETTINGS), rawData);
+
+    if (rawData?.pathFilterSyntax === undefined) {
+      const hasLegacyIgnore =
+        Array.isArray(rawData?.ignorePaths) && rawData.ignorePaths.length > 0;
+      const hasLegacyAllow =
+        Array.isArray(rawData?.onlyAllowPaths) &&
+        rawData.onlyAllowPaths.length > 0;
+      this.settings.pathFilterSyntax =
+        hasLegacyIgnore || hasLegacyAllow ? "regex" : "glob";
+    }
 
     this.settings.serviceType = "myna";
     delete (this.settings as unknown as Record<string, unknown>).s3;
