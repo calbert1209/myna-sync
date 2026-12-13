@@ -145,6 +145,16 @@ describe("Issue #31: Cross-Platform Filename Resilience (Per-File Skip & Report)
     expect(listVaultMarkdownFilesOnDisk(vault)).toEqual(["Healthy.md"]);
     expect(readVaultFile(vault, "Healthy.md")).toBe("Healthy content");
 
+    if (process.platform === "linux") {
+      // Linux is case-sensitive, so findCaseCollisions intentionally allows both paths.
+      expect(readVaultFile(vault, "Folder/Note.md")).toBe("Upper Note");
+      expect(readVaultFile(vault, "folder/note.md")).toBe("Lower Note");
+      expect(
+        sync1.notices.some((msg) => msg.includes("incompatible remote file(s)"))
+      ).toBe(false);
+      return;
+    }
+
     const skipNotice1 = sync1.notices.find((msg) =>
       msg.includes("incompatible remote file(s)")
     );
@@ -263,6 +273,18 @@ describe("Issue #31: Cross-Platform Filename Resilience (Per-File Skip & Report)
     expect(readVaultFile(vaultB, "ValidSecret.md")).toBe(
       "Valid Secret Content"
     );
+
+    if (process.platform === "linux") {
+      // Linux is case-sensitive, so findCaseCollisions intentionally allows both E2EE paths.
+      expect(readVaultFile(vaultB, "Folder/Secret.md")).toBe("Secret Upper");
+      expect(readVaultFile(vaultB, "folder/secret.md")).toBe("Secret Lower");
+      expect(
+        syncRes.notices.some((msg) =>
+          msg.includes("incompatible remote file(s)")
+        )
+      ).toBe(false);
+      return;
+    }
 
     const skipNotice = syncRes.notices.find((msg) =>
       msg.includes("incompatible remote file(s)")
