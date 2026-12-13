@@ -44,6 +44,7 @@ export interface MynaSyncPluginLike extends Plugin {
   autoRunIntervalID?: number;
   appContainerObserver?: MutationObserver;
   serverMaxFileMB?: number;
+  isSyncing?: boolean;
   saveSettings(): Promise<void>;
   syncRun(
     triggerSource?: SyncTriggerSourceType,
@@ -461,9 +462,15 @@ export class ProtectModifyAbortModal extends Modal {
         button.setCta();
         button.onClick(() => {
           this.close();
-          void this.plugin.syncRun("manual", {
-            bypassModifyProtection: true,
-          });
+          void (async () => {
+            const deadline = Date.now() + 3000;
+            while (this.plugin.isSyncing && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            await this.plugin.syncRun("manual", {
+              bypassModifyProtection: true,
+            });
+          })();
         });
       });
   }

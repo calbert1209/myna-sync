@@ -248,13 +248,18 @@ describe("Idiomatic Settings Controls & One-Click Abort Override Modal (#13 / #3
       allowBtn.click();
     });
 
+    const isRemoteMetadataFile = (key: string): boolean =>
+      key === "_remotely-save-metadata-on-remote.json" ||
+      key === "_remotely-save-metadata-on-remote.bin";
+
     await browser.waitUntil(
       async () => {
         const objs = await listRemoteObjects(endpointUrl, token, vaultId);
+        const noteObjs = objs.filter((o) => !isRemoteMetadataFile(o.key));
         const syncing = await browser.execute(
           () => (window as any).app?.plugins?.plugins?.["myna-sync"]?.isSyncing
         );
-        return objs.length === 2 && !syncing;
+        return noteObjs.length === 2 && !syncing;
       },
       {
         timeout: 20000,
@@ -364,8 +369,12 @@ describe("Idiomatic Settings Controls & One-Click Abort Override Modal (#13 / #3
     expect(
       `${autoDiag.captured.join(" | ")} [diag: wasSyncing=${autoDiag.wasSyncing}, pct=${autoDiag.pct}, filesBefore=${autoDiag.filesBefore.join(",")}, filesAfter=${autoDiag.filesAfter.join(",")}, remoteAfter=${remoteAfterAuto.map((o) => o.key).join(",")}, dbg=${autoDiag.consoleDebugs.join("; ")}, errs=${autoDiag.consoleErrors.join("; ")}]`
     ).toContain("20%");
-    expect((await listRemoteObjects(endpointUrl, token, vaultId)).length).toBe(
-      2
-    );
+    const remainingNoteKeys = (
+      await listRemoteObjects(endpointUrl, token, vaultId)
+    )
+      .filter((o) => !isRemoteMetadataFile(o.key))
+      .map((o) => o.key)
+      .sort();
+    expect(remainingNoteKeys).toEqual(["N4.md", "N5.md"]);
   });
 });
