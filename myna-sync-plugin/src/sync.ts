@@ -1851,6 +1851,7 @@ export async function syncer(
   const skippedTooLargeFiles: string[] = [];
   const skippedIncompatiblePaths: SkippedIncompatiblePath[] = [];
   let syncPlan: SyncPlanType | undefined;
+  let syncError: Error | undefined;
 
   try {
     await notifyFunc?.(triggerSource, step);
@@ -2054,6 +2055,7 @@ export async function syncer(
   } catch (error: any) {
     profiler?.insert("start error branch");
     everythingOk = false;
+    syncError = error instanceof Error ? error : new Error(String(error));
     await errNotifyFunc?.(triggerSource, error as Error);
 
     profiler?.insert("finish error branch");
@@ -2076,5 +2078,6 @@ export async function syncer(
     serverMaxFileMB,
     syncPlan,
     everythingOk,
+    syncError,
   };
 }

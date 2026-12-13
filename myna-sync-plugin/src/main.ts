@@ -4,6 +4,7 @@ import cloneDeep from "lodash/cloneDeep";
 import { FileText, RefreshCcw, RotateCcw, createElement } from "lucide";
 import {
   FileSystemAdapter,
+  Menu,
   Notice,
   Platform,
   Plugin,
@@ -46,6 +47,11 @@ import {
   SyncCryptoErrorModal,
 } from "./settings";
 import { ProtectModifyAbortError, syncer } from "./sync";
+import {
+  buildSyncActivityEntry,
+  recordSyncActivityEntry,
+} from "./syncActivity";
+import { SyncActivityModal } from "./syncActivityModal";
 import { SyncPreviewModal } from "./syncPreviewModal";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
@@ -404,6 +410,7 @@ export class MynaSyncPlugin extends Plugin {
     }
 
     const configSaver = async () => await this.saveSettings();
+    const syncStartedAt = Date.now();
 
     const syncRes = await syncer(
       fsLocal,
@@ -475,6 +482,30 @@ export class MynaSyncPlugin extends Plugin {
 
     fsEncrypt.closeResources();
     (profiler as Profiler | undefined)?.clear();
+
+    if (triggerSource !== "dry") {
+      const durationMs = Date.now() - syncStartedAt;
+      const status = syncRes.everythingOk
+        ? "success"
+        : syncRes.syncError instanceof ProtectModifyAbortError
+          ? "aborted"
+          : "failed";
+      const entry = buildSyncActivityEntry({
+        id: `${syncStartedAt}-${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: Date.now(),
+        triggerSource,
+        status,
+        durationMs,
+        syncPlan: syncRes.syncPlan,
+        conflictCopyCount: syncRes.conflictCopyCount,
+        errorMessage: syncRes.syncError?.message,
+        knownSecrets: [
+          resolvedSettings.remote.authToken ?? "",
+          resolvedSettings.password ?? "",
+        ],
+      });
+      await recordSyncActivityEntry(this.db, this.vaultRandomID, entry);
+    }
 
     if (
       triggerSource === "dry" &&
@@ -577,6 +608,15 @@ export class MynaSyncPlugin extends Plugin {
       icon: iconNameSyncWait,
       callback: async () => {
         this.syncRun("dry");
+      },
+    });
+
+    this.addCommand({
+      id: "view-sync-activity-log",
+      name: "View sync activity log",
+      icon: iconNameLogs,
+      callback: () => {
+        this.openSyncActivityModal();
       },
     });
 
@@ -866,6 +906,26 @@ export class MynaSyncPlugin extends Plugin {
       statusBarItem.addEventListener("click", () => {
         void this.syncRun("manual");
       });
+      statusBarItem.addEventListener("contextmenu", (evt) => {
+        const menu = new Menu();
+        menu.addItem((item) =>
+          item
+            .setTitle("Sync Now")
+            .setIcon(iconNameSyncWait)
+            .onClick(() => {
+              void this.syncRun("manual");
+            })
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("View Activity Log")
+            .setIcon(iconNameLogs)
+            .onClick(() => {
+              this.openSyncActivityModal();
+            })
+        );
+        menu.showAtMouseEvent(evt);
+      });
       const span = statusBarItem.createEl("span");
       span.setAttribute("data-tooltip-position", "top");
       this.statusBarItem = statusBarItem;
@@ -1040,6 +1100,28 @@ export class MynaSyncPlugin extends Plugin {
     } catch (error) {
       // just skip
     }
+  }
+
+  openSyncActivityModal() {
+    new SyncActivityModal(this.app, this.db, this.vaultRandomID, {
+      onSyncNow: async () => {
+        await this.syncRun("manual");
+      },
+      getKnownSecrets: async () => {
+        try {
+          const resolved = resolveRuntimeSecrets(
+            this.app.secretStorage,
+            this.settings
+          );
+          return [
+            resolved.remote.authToken ?? "",
+            resolved.password ?? "",
+          ].filter(Boolean);
+        } catch {
+          return [];
+        }
+      },
+    }).open();
   }
 
   enableAutoClearOutputToDBHistIfSet() {

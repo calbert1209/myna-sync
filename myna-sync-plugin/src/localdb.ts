@@ -21,6 +21,7 @@ export const DEFAULT_TBL_SIMPLE_KV_FOR_MISC = "simplekvformisc";
 export const DEFAULT_TBL_PREV_SYNC_RECORDS = "prevsyncrecords";
 export const DEFAULT_TBL_PROFILER_RESULTS = "profilerresults";
 export const DEFAULT_TBL_FILE_CONTENT_HISTORY = "filecontenthistory";
+export const DEFAULT_TBL_SYNC_ACTIVITY = "syncactivity";
 
 /**
  * @deprecated
@@ -64,6 +65,7 @@ export interface InternalDBs {
   prevSyncRecordsTbl: LocalForage;
   profilerResultsTbl: LocalForage;
   fileContentHistoryTbl: LocalForage;
+  syncActivityTbl?: LocalForage;
 
   /**
    * @deprecated
@@ -227,6 +229,10 @@ export const prepareDBs = async (
     fileContentHistoryTbl: localforage.createInstance({
       name: DEFAULT_DB_NAME,
       storeName: DEFAULT_TBL_FILE_CONTENT_HISTORY,
+    }),
+    syncActivityTbl: localforage.createInstance({
+      name: DEFAULT_DB_NAME,
+      storeName: DEFAULT_TBL_SYNC_ACTIVITY,
     }),
   } as InternalDBs;
 
