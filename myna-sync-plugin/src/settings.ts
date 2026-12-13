@@ -25,6 +25,7 @@ import { exportVaultSyncPlansToFiles } from "./debugMode";
 import { getClient } from "./fsGetter";
 import { FakeFsRemote, MEBIBYTE, classifyConnectionError } from "./fsRemote";
 import type { I18n, TransItemType } from "./i18n";
+import { LinkDeviceModal } from "./linkDeviceModal";
 import {
   type InternalDBs,
   clearAllPrevSyncRecordByVault,
@@ -829,6 +830,45 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             } catch {
               // Dropdown already reflects the newly created vault ID.
             }
+          }).open();
+        });
+      });
+
+    new Setting(remoteDiv)
+      .setName("Link another device")
+      .setDesc(
+        "Generate a QR code and setup link to configure Myna-Sync on mobile or another desktop."
+      )
+      .addButton((button) => {
+        button.setButtonText("Link Another Device");
+        button.onClick(() => {
+          let resolved: MynaSyncPluginSettings;
+          try {
+            resolved = resolveRuntimeSecrets(
+              this.app.secretStorage,
+              this.plugin.settings
+            );
+          } catch (err) {
+            new Notice(
+              `Unable to resolve stored credentials: ${err instanceof Error ? err.message : String(err)}`,
+              8000
+            );
+            return;
+          }
+          const endpointUrl = resolved.remote.endpointUrl?.trim() ?? "";
+          const authToken = resolved.remote.authToken?.trim() ?? "";
+          const vaultId = resolved.remote.vaultId?.trim() || "default";
+          if (!endpointUrl || !authToken) {
+            new Notice(
+              "Please configure your server URL and access token before linking another device."
+            );
+            return;
+          }
+          new LinkDeviceModal(this.app, {
+            endpointUrl,
+            vaultId,
+            authToken,
+            password: resolved.password || undefined,
           }).open();
         });
       });

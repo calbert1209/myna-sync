@@ -23,11 +23,18 @@ import {
 } from "./configPersist";
 import { translateCryptoError } from "./cryptoErrors";
 import { exportSingleSyncPlanToFile } from "./debugMode";
+import {
+  SETUP_PROTOCOL_ACTION,
+  applyDeviceSetupSecretsAndSettings,
+  parseSetupDeepLinkParams,
+} from "./deviceOnboarding";
 import { FakeFsEncrypt } from "./fsEncrypt";
 import { getClient } from "./fsGetter";
 import { FakeFsLocal } from "./fsLocal";
+import { FakeFsRemote } from "./fsRemote";
 import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
+import { ConfirmDeviceSetupModal } from "./linkDeviceModal";
 import {
   type InternalDBs,
   clearAllLoggerOutputRecords,
@@ -665,6 +672,10 @@ export class MynaSyncPlugin extends Plugin {
       },
     });
 
+    this.registerObsidianProtocolHandler(SETUP_PROTOCOL_ACTION, (params) => {
+      this.handleSetupProtocol(params);
+    });
+
     this.addSettingTab(new MynaSyncSettingTab(this.app, this));
 
     this.enableCheckingFileStat();
@@ -1220,6 +1231,40 @@ export class MynaSyncPlugin extends Plugin {
     } catch (error) {
       // just skip
     }
+  }
+
+  handleSetupProtocol(params: Record<string, string | undefined>) {
+    const parsed = parseSetupDeepLinkParams(params);
+    if (!parsed.valid) {
+      new Notice(`Invalid Myna-Sync setup link: ${parsed.error}`, 8000);
+      return;
+    }
+    const payload = parsed.payload;
+    new ConfirmDeviceSetupModal(this.app, payload, async () => {
+      await applyDeviceSetupSecretsAndSettings(
+        this.app.secretStorage,
+        this.settings,
+        payload
+      );
+      await this.saveSettings();
+
+      const resolved = resolveRuntimeSecrets(
+        this.app.secretStorage,
+        this.settings
+      );
+      const client = new FakeFsRemote(resolved.remote);
+      const ok = await client.checkConnect();
+      if (ok) {
+        new Notice(
+          `Connected to Myna-Sync vault "${payload.vaultId}" (${payload.endpointUrl}).`
+        );
+      } else {
+        new Notice(
+          "Saved Myna-Sync setup, but connectivity check failed. Please verify server status.",
+          8000
+        );
+      }
+    }).open();
   }
 
   openSyncActivityModal() {
