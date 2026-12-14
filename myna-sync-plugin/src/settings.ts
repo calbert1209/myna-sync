@@ -51,6 +51,7 @@ export interface MynaSyncPluginLike extends Plugin {
     options?: { bypassModifyProtection?: boolean }
   ): Promise<void>;
   rescheduleAutoSync(intervalMs: number): void;
+  onSyncOnEditSettingsChanged?(): void;
   setStatusBarVisible?(visible: boolean): void;
   updateLastSyncMsg(
     s: SyncTriggerSourceType | undefined,
@@ -1005,6 +1006,48 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
             this.plugin.rescheduleAutoSync(realVal);
           });
+      });
+
+    new Setting(basicDiv)
+      .setName("Sync on edit")
+      .setDesc(
+        "Automatically sync after creating, modifying, deleting, or renaming notes (and flush pending edits when backgrounding)."
+      )
+      .addToggle((toggle) => {
+        if (toggle.toggleEl) {
+          toggle.toggleEl.dataset.setting = "sync-on-edit-enabled";
+        }
+        toggle
+          .setValue(this.plugin.settings.syncOnEditEnabled === true)
+          .onChange(async (val) => {
+            this.plugin.settings.syncOnEditEnabled = val;
+            await this.plugin.saveSettings();
+            this.plugin.onSyncOnEditSettingsChanged?.();
+          });
+      });
+
+    new Setting(basicDiv)
+      .setName("Sync on edit delay")
+      .setDesc("Quiet window after the last edit before triggering auto-sync.")
+      .addDropdown((dropdown) => {
+        if (dropdown.selectEl) {
+          dropdown.selectEl.dataset.setting = "sync-on-edit-delay";
+        }
+        dropdown.addOption("5000", "5 seconds");
+        dropdown.addOption("15000", "15 seconds");
+        dropdown.addOption("30000", "30 seconds");
+        const curDelay = this.plugin.settings.syncOnEditDelayMs ?? 15000;
+        if (![5000, 15000, 30000].includes(curDelay)) {
+          dropdown.addOption(`${curDelay}`, `${curDelay} ms`);
+        }
+        dropdown.setValue(`${curDelay}`).onChange(async (val: string) => {
+          const parsed = Number.parseInt(val, 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            this.plugin.settings.syncOnEditDelayMs = parsed;
+            await this.plugin.saveSettings();
+            this.plugin.onSyncOnEditSettingsChanged?.();
+          }
+        });
       });
 
     new Setting(basicDiv)

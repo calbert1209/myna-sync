@@ -71,6 +71,14 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export interface VaultStateInfo {
+  notModified: boolean;
+  vaultId: string;
+  revision?: number;
+  etag?: string;
+  updatedAt?: string;
+}
+
 export interface VaultInfo {
   id: string;
   createdAt: string;
@@ -447,6 +455,51 @@ export class FakeFsRemote extends FakeFs {
       method: "DELETE",
       allowedStatuses: [204],
     });
+  }
+
+  /**
+   * Fetch the lightweight vault revision/ETag state for change detection.
+   */
+  async getVaultState(ifNoneMatchEtag?: string): Promise<VaultStateInfo> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const headers: Record<string, string> = {};
+    if (ifNoneMatchEtag) {
+      headers["If-None-Match"] = ifNoneMatchEtag;
+    }
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/state`, {
+      method: "GET",
+      headers,
+      allowedStatuses: [304, 404],
+    });
+    if (rsp.status === 304) {
+      return {
+        notModified: true,
+        vaultId,
+        etag: ifNoneMatchEtag,
+      };
+    }
+    if (rsp.status === 404) {
+      return {
+        notModified: false,
+        vaultId,
+      };
+    }
+    const data = parseJsonResponse<{
+      vaultId?: string;
+      revision?: number;
+      updatedAt?: string;
+    }>(rsp);
+    const etag = getHeader(rsp.headers, "ETag");
+    return {
+      notModified: false,
+      vaultId: data.vaultId ?? vaultId,
+      revision: typeof data.revision === "number" ? data.revision : undefined,
+      etag:
+        etag ??
+        (typeof data.revision === "number" ? `"${data.revision}"` : undefined),
+      updatedAt: data.updatedAt,
+    };
   }
 
   async ensureVault(): Promise<string> {

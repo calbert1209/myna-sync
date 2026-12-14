@@ -67,6 +67,8 @@ export interface MynaSyncPluginSettings {
   pathFilterSyntax?: PathFilterSyntaxType;
   syncPaused?: boolean;
   pauseOnMeteredNetwork?: boolean;
+  syncOnEditEnabled?: boolean;
+  syncOnEditDelayMs?: number;
   enableStatusBarInfo?: boolean;
   deleteToWhere?: "system" | "obsidian";
   conflictAction?: ConflictActionType;

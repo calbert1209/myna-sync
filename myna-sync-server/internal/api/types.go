@@ -27,6 +27,14 @@ type CreateVaultRequest struct {
 	ID string `json:"id"`
 }
 
+// VaultStateResponse describes the lightweight revision state of a vault.
+type VaultStateResponse struct {
+	VaultID   string `json:"vaultId"`
+	Revision  int64  `json:"revision"`
+	UpdatedAt string `json:"updatedAt"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
 // ObjectEntity describes a stored vault object and its client/server timestamps.
 type ObjectEntity struct {
 	Key      string `json:"key"`

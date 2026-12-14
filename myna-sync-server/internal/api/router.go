@@ -58,6 +58,8 @@ func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, upload
 	mux.HandleFunc("GET /v1/me", rt.handleMe)
 	mux.HandleFunc("GET /v1/vaults", rt.handleListVaults)
 	mux.HandleFunc("POST /v1/vaults", rt.handleCreateVault)
+	mux.HandleFunc("HEAD /v1/vaults/{vaultId}", rt.handleHeadVault)
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/state", rt.handleGetVaultState)
 	mux.HandleFunc("DELETE /v1/vaults/{vaultId}", rt.handleDeleteVault)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/objects", rt.handleListObjects)
 	mux.HandleFunc("HEAD /v1/vaults/{vaultId}/objects", rt.handleHeadObject)
@@ -178,9 +180,12 @@ func (rt *router) handleListVaults(w http.ResponseWriter, r *http.Request) {
 		}
 
 		createdAt := fallbackTime
-		markerKey := TenantVaultPrefix(p.UserID, slug) + VaultMarkerName
-		if info, err := rt.store.Stat(r.Context(), markerKey); err == nil && !info.LastModified.IsZero() {
-			createdAt = info.LastModified.UTC().Format(time.RFC3339)
+		if marker, info, err := rt.readVaultMarker(r.Context(), p.UserID, slug); err == nil {
+			if marker.CreatedAt != "" {
+				createdAt = marker.CreatedAt
+			} else if info != nil && !info.LastModified.IsZero() {
+				createdAt = info.LastModified.UTC().Format(time.RFC3339)
+			}
 		}
 
 		vaults = append(vaults, VaultInfo{
@@ -207,20 +212,47 @@ func (rt *router) handleCreateVault(w http.ResponseWriter, r *http.Request) {
 	}
 
 	markerKey := TenantVaultPrefix(p.UserID, req.ID) + VaultMarkerName
-	info, err := rt.store.Put(r.Context(), markerKey, strings.NewReader("{}"), 2, "application/json", nil)
+	nowStr := rt.now().UTC().Format(time.RFC3339Nano)
+	marker := vaultMarker{
+		Revision:  1,
+		CreatedAt: nowStr,
+		UpdatedAt: nowStr,
+	}
+	if existing, _, err := rt.readVaultMarker(r.Context(), p.UserID, req.ID); err == nil && existing != nil {
+		marker = *existing
+		if marker.Revision < 1 {
+			marker.Revision = 1
+		}
+		if marker.CreatedAt == "" {
+			marker.CreatedAt = nowStr
+		}
+		if marker.UpdatedAt == "" {
+			marker.UpdatedAt = nowStr
+		}
+	}
+	markerData, err := json.Marshal(marker)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to encode vault marker")
+		return
+	}
+	info, err := rt.store.Put(r.Context(), markerKey, bytes.NewReader(markerData), int64(len(markerData)), "application/json", nil)
 	if err != nil {
 		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to create vault")
 		return
 	}
 
-	createdAt := rt.now().UTC()
-	if info != nil && !info.LastModified.IsZero() {
-		createdAt = info.LastModified.UTC()
+	createdAt := marker.CreatedAt
+	if createdAt == "" {
+		if info != nil && !info.LastModified.IsZero() {
+			createdAt = info.LastModified.UTC().Format(time.RFC3339)
+		} else {
+			createdAt = rt.now().UTC().Format(time.RFC3339)
+		}
 	}
 
 	WriteJSON(w, http.StatusCreated, VaultInfo{
 		ID:        req.ID,
-		CreatedAt: createdAt.Format(time.RFC3339),
+		CreatedAt: createdAt,
 	})
 }
 
@@ -457,6 +489,11 @@ func (rt *router) handlePutObjectContent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if err := rt.bumpVaultRevision(r.Context(), p.UserID, vaultID); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to update vault revision")
+		return
+	}
+
 	WriteJSON(w, http.StatusOK, blobInfoToObjectEntity(sanitizedKey, info))
 }
 
@@ -473,6 +510,11 @@ func (rt *router) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 
 	if err := rt.store.Delete(r.Context(), fullKey); err != nil {
 		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to delete object")
+		return
+	}
+
+	if err := rt.bumpVaultRevision(r.Context(), p.UserID, vaultID); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to update vault revision")
 		return
 	}
 
@@ -632,6 +674,11 @@ func (rt *router) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	info, err := rt.store.CompleteChunkedUpload(r.Context(), fullKey, payload.BackendUploadID, chunks, payload.ContentType, meta)
 	if err != nil {
 		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to complete chunked upload")
+		return
+	}
+
+	if err := rt.bumpVaultRevision(r.Context(), p.UserID, vaultID); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to update vault revision")
 		return
 	}
 
@@ -802,4 +849,154 @@ func blobInfoToObjectEntity(relKey string, info *storage.BlobInfo) ObjectEntity 
 		CTimeCli: ctimeCli,
 		MTimeSvr: mtimeSvr,
 	}
+}
+
+type vaultMarker struct {
+	Revision  int64  `json:"revision"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
+func (rt *router) readVaultMarker(ctx context.Context, userID, vaultID string) (*vaultMarker, *storage.BlobInfo, error) {
+	markerKey := TenantVaultPrefix(userID, vaultID) + VaultMarkerName
+	rc, info, err := rt.store.Get(ctx, markerKey, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rc.Close()
+
+	data, err := io.ReadAll(io.LimitReader(rc, maxJSONBodyBytes))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var marker vaultMarker
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 {
+		if err := json.Unmarshal(trimmed, &marker); err != nil {
+			marker = vaultMarker{}
+		}
+	}
+	if marker.CreatedAt == "" && info != nil && !info.LastModified.IsZero() {
+		marker.CreatedAt = info.LastModified.UTC().Format(time.RFC3339)
+	}
+	if marker.UpdatedAt == "" {
+		if info != nil && !info.LastModified.IsZero() {
+			marker.UpdatedAt = info.LastModified.UTC().Format(time.RFC3339Nano)
+		} else {
+			marker.UpdatedAt = marker.CreatedAt
+		}
+	}
+	return &marker, info, nil
+}
+
+func (rt *router) bumpVaultRevision(ctx context.Context, userID, vaultID string) error {
+	nowStr := rt.now().UTC().Format(time.RFC3339Nano)
+	marker := vaultMarker{
+		Revision:  0,
+		CreatedAt: nowStr,
+		UpdatedAt: nowStr,
+	}
+	if existing, _, err := rt.readVaultMarker(ctx, userID, vaultID); err == nil && existing != nil {
+		marker = *existing
+	} else if err != nil && !errors.Is(err, storage.ErrBlobNotFound) {
+		return err
+	}
+	marker.Revision++
+	marker.UpdatedAt = nowStr
+	if marker.CreatedAt == "" {
+		marker.CreatedAt = nowStr
+	}
+
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	markerKey := TenantVaultPrefix(userID, vaultID) + VaultMarkerName
+	_, err = rt.store.Put(ctx, markerKey, bytes.NewReader(data), int64(len(data)), "application/json", nil)
+	return err
+}
+
+func vaultRevisionETag(revision int64) string {
+	return fmt.Sprintf(`"%d"`, revision)
+}
+
+func matchesIfNoneMatch(headerVal, etag string) bool {
+	if headerVal == "" || etag == "" {
+		return false
+	}
+	unquotedTarget := strings.Trim(strings.TrimPrefix(strings.TrimSpace(etag), "W/"), `"`)
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		candUnquoted := strings.Trim(strings.TrimPrefix(cand, "W/"), `"`)
+		if cand == etag || (candUnquoted != "" && candUnquoted == unquotedTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+func (rt *router) handleHeadVault(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	marker, _, err := rt.readVaultMarker(r.Context(), p.UserID, vaultID)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	etag := vaultRevisionETag(marker.Revision)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Myna-Vault-Revision", strconv.FormatInt(marker.Revision, 10))
+	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (rt *router) handleGetVaultState(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid vault id")
+		return
+	}
+
+	marker, _, err := rt.readVaultMarker(r.Context(), p.UserID, vaultID)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			WriteError(w, http.StatusNotFound, "not_found", "vault not found")
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to read vault state")
+		return
+	}
+
+	etag := vaultRevisionETag(marker.Revision)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("X-Myna-Vault-Revision", strconv.FormatInt(marker.Revision, 10))
+	if matchesIfNoneMatch(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, VaultStateResponse{
+		VaultID:   vaultID,
+		Revision:  marker.Revision,
+		UpdatedAt: marker.UpdatedAt,
+		CreatedAt: marker.CreatedAt,
+	})
 }

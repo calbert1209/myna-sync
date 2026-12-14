@@ -7,8 +7,8 @@ import (
 
 const (
 	corsAllowedMethods = "GET, PUT, POST, DELETE, HEAD, OPTIONS"
-	corsAllowedHeaders = "Authorization, Content-Type, Content-Length, Range, Cache-Control, X-Myna-Mtime-Cli, X-Myna-Ctime-Cli"
-	corsExposeHeaders  = "ETag, Content-Length, Content-Type, Content-Range, Accept-Ranges, Last-Modified, X-Myna-Mtime-Cli, X-Myna-Ctime-Cli"
+	corsAllowedHeaders = "Authorization, Content-Type, Content-Length, Range, Cache-Control, If-None-Match, X-Myna-Mtime-Cli, X-Myna-Ctime-Cli"
+	corsExposeHeaders  = "ETag, Content-Length, Content-Type, Content-Range, Accept-Ranges, Last-Modified, X-Myna-Mtime-Cli, X-Myna-Ctime-Cli, X-Myna-Vault-Revision"
 	corsMaxAge         = "86400"
 )
 
