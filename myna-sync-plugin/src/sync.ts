@@ -2,6 +2,7 @@
 import AggregateError from "aggregate-error";
 import PQueue from "p-queue";
 import type {
+  ConfigSyncSettings,
   ConflictActionType,
   Entity,
   MixedEntity,
@@ -11,6 +12,7 @@ import type {
   SyncDirectionType,
   SyncTriggerSourceType,
 } from "./baseTypes";
+import { isConfigPathAllowed } from "./configSync";
 import { copyFile, copyFileOrFolder, copyFolder } from "./copyLogic";
 import type { FakeFs } from "./fsAll";
 import type { FakeFsEncrypt } from "./fsEncrypt";
@@ -131,7 +133,8 @@ export const checkIsSkipItemOrNotByName = (
   configDir: string,
   ignorePaths: string[],
   onlyAllowPaths: string[],
-  pathFilterSyntax: PathFilterSyntaxType = "glob"
+  pathFilterSyntax: PathFilterSyntaxType = "glob",
+  configSync?: ConfigSyncSettings
 ): IsSkipResult => {
   if (key === undefined) {
     throw Error(`checkIsSkipItemOrNotByName meets undefinded key!`);
@@ -183,10 +186,12 @@ export const checkIsSkipItemOrNotByName = (
     }
   }
 
-  // Config dir and bookmarks are always skipped.
+  // Config dir is skipped unless explicitly enabled via configSync.
   if (finalIsIgnored === undefined) {
     if (isInsideObsFolder(key, configDir)) {
-      finalIsIgnored = true;
+      const allowedConfig = isConfigPathAllowed(key, configDir, configSync);
+      isExplictlyIgnored = !allowedConfig;
+      finalIsIgnored = !allowedConfig;
     }
   }
 
@@ -323,7 +328,8 @@ const ensembleMixedEnties = async (
   serviceType: SUPPORTED_SERVICES_TYPE,
 
   profiler: Profiler | undefined,
-  pathFilterSyntax: PathFilterSyntaxType = "glob"
+  pathFilterSyntax: PathFilterSyntaxType = "glob",
+  configSync?: ConfigSyncSettings
 ): Promise<SyncPlanType> => {
   profiler?.addIndent();
   profiler?.insert("ensembleMixedEnties: enter");
@@ -350,7 +356,8 @@ const ensembleMixedEnties = async (
       configDir,
       ignorePaths,
       onlyAllowPaths,
-      pathFilterSyntax
+      pathFilterSyntax,
+      configSync
     );
     skipOrNotResults[key] = skipOrNot;
     if (skipOrNot.finalIsIgnored && !key.startsWith(configDir)) {
@@ -388,7 +395,8 @@ const ensembleMixedEnties = async (
           configDir,
           ignorePaths,
           onlyAllowPaths,
-          pathFilterSyntax
+          pathFilterSyntax,
+          configSync
         );
         skipOrNotResults[key] = skipOrNot;
       }
@@ -424,7 +432,8 @@ const ensembleMixedEnties = async (
         configDir,
         ignorePaths,
         onlyAllowPaths,
-        pathFilterSyntax
+        pathFilterSyntax,
+        configSync
       );
       skipOrNotResults[key] = skipOrNot;
     }
@@ -2034,7 +2043,8 @@ export async function syncer(
       fsEncrypt,
       settings.serviceType,
       profiler,
-      settings.pathFilterSyntax ?? "glob"
+      settings.pathFilterSyntax ?? "glob",
+      settings.configSync
     );
     profiler?.insert(`finish step${step} (build partial mixedEntity)`);
 

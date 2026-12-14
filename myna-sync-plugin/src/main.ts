@@ -102,6 +102,12 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   syncDirection: "bidirectional",
   enableMobileStatusBar: false,
   encryptionMethod: "openssl-base64",
+  configSync: {
+    appearanceAndThemes: false,
+    hotkeysAndCoreSettings: false,
+    bookmarks: false,
+    communityPlugins: false,
+  },
   profiler: DEFAULT_PROFILER_CONFIG,
 };
 
@@ -226,7 +232,8 @@ export class MynaSyncPlugin extends Plugin {
       this.app.vault.configDir,
       this.manifest.id,
       profiler,
-      resolvedSettings.deleteToWhere ?? "system"
+      resolvedSettings.deleteToWhere ?? "system",
+      resolvedSettings.configSync
     );
     const fsRemote = getClient(
       resolvedSettings,
@@ -908,6 +915,19 @@ export class MynaSyncPlugin extends Plugin {
     if (this.settings.pauseOnMeteredNetwork === undefined) {
       this.settings.pauseOnMeteredNetwork = false;
     }
+    if (this.settings.configSync === undefined) {
+      this.settings.configSync = {
+        appearanceAndThemes: false,
+        hotkeysAndCoreSettings: false,
+        bookmarks: false,
+        communityPlugins: false,
+      };
+    } else {
+      this.settings.configSync.appearanceAndThemes ??= false;
+      this.settings.configSync.hotkeysAndCoreSettings ??= false;
+      this.settings.configSync.bookmarks ??= false;
+      this.settings.configSync.communityPlugins ??= false;
+    }
     if (this.settings.profiler === undefined) {
       this.settings.profiler = cloneDeep(DEFAULT_PROFILER_CONFIG);
     }
@@ -1045,7 +1065,8 @@ export class MynaSyncPlugin extends Plugin {
       this.app.vault.configDir,
       this.settings.ignorePaths ?? [],
       this.settings.onlyAllowPaths ?? [],
-      this.settings.pathFilterSyntax ?? "glob"
+      this.settings.pathFilterSyntax ?? "glob",
+      this.settings.configSync
     );
     return res.finalIsIgnored;
   }

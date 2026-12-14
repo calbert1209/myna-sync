@@ -1853,6 +1853,88 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     }
 
     //////////////////////////////////////////////////
+    // below for Vault Configuration Sync
+    //////////////////////////////////////////////////
+
+    const configSyncDiv = createCollapsibleSection(
+      containerEl,
+      "Vault Configuration Sync"
+    );
+
+    configSyncDiv.createEl("p", {
+      text: "Selectively sync Obsidian configuration categories. Volatile workspace state (workspace.json, workspace-mobile.json) and myna-sync/data.json are always excluded. Plugin or theme updates may require an Obsidian reload.",
+      cls: "setting-item-description",
+    });
+
+    const ensureConfigSync = () => {
+      if (!this.plugin.settings.configSync) {
+        this.plugin.settings.configSync = {
+          appearanceAndThemes: false,
+          hotkeysAndCoreSettings: false,
+          bookmarks: false,
+          communityPlugins: false,
+        };
+      }
+      return this.plugin.settings.configSync;
+    };
+
+    new Setting(configSyncDiv)
+      .setName("Appearance & Themes")
+      .setDesc("Sync appearance.json, themes/**, and CSS snippets/**.")
+      .addToggle((toggle) => {
+        toggle
+          .setValue(
+            this.plugin.settings.configSync?.appearanceAndThemes === true
+          )
+          .onChange(async (val) => {
+            ensureConfigSync().appearanceAndThemes = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(configSyncDiv)
+      .setName("Hotkeys & Core Settings")
+      .setDesc(
+        "Sync app.json, core-plugins.json, hotkeys.json, graph.json, and types.json."
+      )
+      .addToggle((toggle) => {
+        toggle
+          .setValue(
+            this.plugin.settings.configSync?.hotkeysAndCoreSettings === true
+          )
+          .onChange(async (val) => {
+            ensureConfigSync().hotkeysAndCoreSettings = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(configSyncDiv)
+      .setName("Bookmarks")
+      .setDesc("Sync bookmarks.json across devices.")
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.configSync?.bookmarks === true)
+          .onChange(async (val) => {
+            ensureConfigSync().bookmarks = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(configSyncDiv)
+      .setName("Community Plugins")
+      .setDesc(
+        "Sync community-plugins.json and plugins/** (excluding myna-sync/data.json and cache/log files)."
+      )
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.configSync?.communityPlugins === true)
+          .onChange(async (val) => {
+            ensureConfigSync().communityPlugins = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    //////////////////////////////////////////////////
     // below for debug
     //////////////////////////////////////////////////
 

@@ -1,4 +1,9 @@
-import { DEFAULT_DEBUG_FOLDER, type Entity } from "./baseTypes";
+import {
+  type ConfigSyncSettings,
+  DEFAULT_DEBUG_FOLDER,
+  type Entity,
+} from "./baseTypes";
+import { isConfigPathAllowed, isConfigSyncAnyEnabled } from "./configSync";
 import { FakeFs } from "./fsAll";
 
 import { TFile, TFolder, type Vault } from "obsidian";
@@ -11,13 +16,15 @@ export class FakeFsLocal extends FakeFs {
   pluginID: string;
   profiler: Profiler | undefined;
   deleteToWhere: "obsidian" | "system";
+  configSync?: ConfigSyncSettings;
   kind: "local";
   constructor(
     vault: Vault,
     configDir: string,
     pluginID: string,
     profiler: Profiler | undefined,
-    deleteToWhere: "obsidian" | "system"
+    deleteToWhere: "obsidian" | "system",
+    configSync?: ConfigSyncSettings
   ) {
     super();
 
@@ -26,6 +33,7 @@ export class FakeFsLocal extends FakeFs {
     this.pluginID = pluginID;
     this.profiler = profiler;
     this.deleteToWhere = deleteToWhere;
+    this.configSync = configSync;
     this.kind = "local";
   }
 
@@ -92,9 +100,82 @@ export class FakeFsLocal extends FakeFs {
 
     this.profiler?.insert("finish transforming walk for local");
 
+    if (isConfigSyncAnyEnabled(this.configSync)) {
+      await this.walkConfigDir(local);
+    }
+
     this.profiler?.insert("finish walk for local");
     this.profiler?.removeIndent();
     return local;
+  }
+
+  private async walkConfigDir(local: Entity[]): Promise<void> {
+    const cleanConfigDir = this.configDir.replace(/\/+$/, "");
+    if (!(await this.vault.adapter.exists(cleanConfigDir))) {
+      return;
+    }
+
+    local.push({
+      key: `${cleanConfigDir}/`,
+      keyRaw: `${cleanConfigDir}/`,
+      size: 0,
+      sizeRaw: 0,
+    });
+
+    const queue: string[] = [cleanConfigDir];
+    while (queue.length > 0) {
+      const dir = queue.shift()!;
+      const listed = await this.vault.adapter.list(dir);
+      for (const folder of listed.folders) {
+        const folderKey = folder.endsWith("/") ? folder : `${folder}/`;
+        if (
+          isConfigPathAllowed(
+            folderKey,
+            this.configDir,
+            this.configSync,
+            this.pluginID
+          )
+        ) {
+          local.push({
+            key: folderKey,
+            keyRaw: folderKey,
+            size: 0,
+            sizeRaw: 0,
+          });
+          queue.push(folder.replace(/\/+$/, ""));
+        }
+      }
+      for (const filePath of listed.files) {
+        if (
+          !isConfigPathAllowed(
+            filePath,
+            this.configDir,
+            this.configSync,
+            this.pluginID
+          )
+        ) {
+          continue;
+        }
+        const statRes = await this.vault.adapter.stat(filePath);
+        if (!statRes) continue;
+        let mtimeLocal: number | undefined = statRes.mtime;
+        if (mtimeLocal <= 0) {
+          mtimeLocal = statRes.ctime;
+        }
+        if (mtimeLocal <= 0) {
+          mtimeLocal = Date.now();
+        }
+        local.push({
+          key: filePath,
+          keyRaw: filePath,
+          mtimeCli: mtimeLocal,
+          mtimeSvr: mtimeLocal,
+          ctimeCli: statRes.ctime,
+          size: statRes.size,
+          sizeRaw: statRes.size,
+        });
+      }
+    }
   }
 
   async walkPartial(): Promise<Entity[]> {
