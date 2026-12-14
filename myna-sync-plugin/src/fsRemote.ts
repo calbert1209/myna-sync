@@ -84,6 +84,13 @@ export interface VaultInfo {
   createdAt: string;
 }
 
+export interface VaultStats {
+  id: string;
+  objectCount: number;
+  totalBytes: number;
+  lastModified: string;
+}
+
 export interface ProfileAndVaults {
   userId: string;
   maxFileMB?: number;
@@ -455,6 +462,49 @@ export class FakeFsRemote extends FakeFs {
       method: "DELETE",
       allowedStatuses: [204],
     });
+  }
+
+  /**
+   * Fetch object count and byte usage stats for a remote vault.
+   */
+  async getVaultStats(vaultId?: string): Promise<VaultStats> {
+    const targetVaultId =
+      vaultId?.trim() ||
+      this.activeVaultId ||
+      this.configuredVaultId ||
+      "default";
+    const encodedVault = encodeURIComponent(targetVaultId);
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/stats`, {
+      method: "GET",
+    });
+    const data = parseJsonResponse<Partial<VaultStats>>(rsp);
+    return {
+      id: data.id ?? targetVaultId,
+      objectCount: typeof data.objectCount === "number" ? data.objectCount : 0,
+      totalBytes: typeof data.totalBytes === "number" ? data.totalBytes : 0,
+      lastModified: data.lastModified ?? "",
+    };
+  }
+
+  /**
+   * Rename a remote vault to a new unused vault ID.
+   */
+  async renameVault(vaultId: string, newVaultId: string): Promise<VaultInfo> {
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/rename`, {
+      method: "POST",
+      contentType: "application/json",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ newId: newVaultId }),
+    });
+    const data = parseJsonResponse<Partial<VaultInfo>>(rsp);
+    if (this.activeVaultId === vaultId) {
+      this.activeVaultId = data.id ?? newVaultId;
+    }
+    return {
+      id: data.id ?? newVaultId,
+      createdAt: data.createdAt ?? "",
+    };
   }
 
   /**

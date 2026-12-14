@@ -60,6 +60,8 @@ func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, upload
 	mux.HandleFunc("POST /v1/vaults", rt.handleCreateVault)
 	mux.HandleFunc("HEAD /v1/vaults/{vaultId}", rt.handleHeadVault)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/state", rt.handleGetVaultState)
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/stats", rt.handleGetVaultStats)
+	mux.HandleFunc("POST /v1/vaults/{vaultId}/rename", rt.handleRenameVault)
 	mux.HandleFunc("DELETE /v1/vaults/{vaultId}", rt.handleDeleteVault)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/objects", rt.handleListObjects)
 	mux.HandleFunc("HEAD /v1/vaults/{vaultId}/objects", rt.handleHeadObject)
@@ -998,5 +1000,228 @@ func (rt *router) handleGetVaultState(w http.ResponseWriter, r *http.Request) {
 		Revision:  marker.Revision,
 		UpdatedAt: marker.UpdatedAt,
 		CreatedAt: marker.CreatedAt,
+	})
+}
+
+func (rt *router) handleGetVaultStats(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid vault id")
+		return
+	}
+
+	marker, markerInfo, markerErr := rt.readVaultMarker(r.Context(), p.UserID, vaultID)
+	if markerErr != nil && !errors.Is(markerErr, storage.ErrBlobNotFound) {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to inspect vault")
+		return
+	}
+
+	vaultPrefix := TenantVaultPrefix(p.UserID, vaultID)
+	var objectCount int64
+	var totalBytes int64
+	var lastModified time.Time
+	hasAnyBlob := markerErr == nil
+
+	cursor := ""
+	for {
+		res, err := rt.store.List(r.Context(), storage.ListOptions{
+			Prefix: vaultPrefix,
+			Cursor: cursor,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to list vault objects")
+			return
+		}
+		for _, blob := range res.Blobs {
+			if !strings.HasPrefix(blob.Key, vaultPrefix) {
+				continue
+			}
+			hasAnyBlob = true
+			relKey := strings.TrimPrefix(blob.Key, vaultPrefix)
+			if relKey == VaultMarkerName || strings.HasSuffix(relKey, "/"+VaultMarkerName) {
+				continue
+			}
+			if strings.HasPrefix(relKey, "_uploads/") || strings.HasPrefix(relKey, "_system/") {
+				continue
+			}
+			objectCount++
+			totalBytes += blob.Size
+			if blob.LastModified.After(lastModified) {
+				lastModified = blob.LastModified
+			}
+		}
+		if !res.Truncated || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+
+	if !hasAnyBlob {
+		WriteError(w, http.StatusNotFound, "not_found", "vault not found")
+		return
+	}
+
+	lastModifiedStr := ""
+	if !lastModified.IsZero() {
+		lastModifiedStr = lastModified.UTC().Format(time.RFC3339)
+	} else if marker != nil && marker.UpdatedAt != "" {
+		lastModifiedStr = marker.UpdatedAt
+	} else if markerInfo != nil && !markerInfo.LastModified.IsZero() {
+		lastModifiedStr = markerInfo.LastModified.UTC().Format(time.RFC3339)
+	} else {
+		lastModifiedStr = rt.now().UTC().Format(time.RFC3339)
+	}
+
+	WriteJSON(w, http.StatusOK, VaultStatsResponse{
+		ID:           vaultID,
+		ObjectCount:  objectCount,
+		TotalBytes:   totalBytes,
+		LastModified: lastModifiedStr,
+	})
+}
+
+func (rt *router) handleRenameVault(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid vault id")
+		return
+	}
+
+	var req RenameVaultRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	newID := strings.TrimSpace(req.NewID)
+	if err := ValidateVaultID(newID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid target vault id")
+		return
+	}
+	if newID == vaultID {
+		WriteError(w, http.StatusBadRequest, "bad_request", "new vault id must differ from current vault id")
+		return
+	}
+
+	// Check if target vault already exists before touching anything.
+	targetPrefix := TenantVaultPrefix(p.UserID, newID)
+	if _, _, err := rt.readVaultMarker(r.Context(), p.UserID, newID); err == nil {
+		WriteError(w, http.StatusConflict, "vault_already_exists", "target vault already exists")
+		return
+	} else if !errors.Is(err, storage.ErrBlobNotFound) {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to check target vault")
+		return
+	}
+	if targetList, err := rt.store.List(r.Context(), storage.ListOptions{Prefix: targetPrefix, Limit: 1}); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to check target vault")
+		return
+	} else if len(targetList.Blobs) > 0 {
+		WriteError(w, http.StatusConflict, "vault_already_exists", "target vault already exists")
+		return
+	}
+
+	// Collect all source blobs.
+	srcPrefix := TenantVaultPrefix(p.UserID, vaultID)
+	srcMarker, _, markerErr := rt.readVaultMarker(r.Context(), p.UserID, vaultID)
+	if markerErr != nil && !errors.Is(markerErr, storage.ErrBlobNotFound) {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to read source vault")
+		return
+	}
+
+	var srcKeys []string
+	cursor := ""
+	for {
+		res, err := rt.store.List(r.Context(), storage.ListOptions{
+			Prefix: srcPrefix,
+			Cursor: cursor,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to list source vault objects")
+			return
+		}
+		for _, blob := range res.Blobs {
+			if strings.HasPrefix(blob.Key, srcPrefix) {
+				srcKeys = append(srcKeys, blob.Key)
+			}
+		}
+		if !res.Truncated || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+
+	if markerErr != nil && len(srcKeys) == 0 {
+		WriteError(w, http.StatusNotFound, "not_found", "source vault not found")
+		return
+	}
+
+	// Phase 1: Copy all non-marker objects to target prefix. Never delete source on partial failure.
+	for _, srcKey := range srcKeys {
+		relKey := strings.TrimPrefix(srcKey, srcPrefix)
+		if relKey == VaultMarkerName || strings.HasSuffix(relKey, "/"+VaultMarkerName) {
+			continue
+		}
+		rc, info, err := rt.store.Get(r.Context(), srcKey, nil)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to read source object during rename")
+			return
+		}
+		ct := "application/octet-stream"
+		var size int64 = -1
+		var meta map[string]string
+		if info != nil {
+			if info.ContentType != "" {
+				ct = info.ContentType
+			}
+			size = info.Size
+			meta = info.Metadata
+		}
+		_, putErr := rt.store.Put(r.Context(), targetPrefix+relKey, rc, size, ct, meta)
+		_ = rc.Close()
+		if putErr != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to copy object to target vault during rename")
+			return
+		}
+	}
+
+	// Phase 2: Write target vault marker.
+	nowStr := rt.now().UTC().Format(time.RFC3339Nano)
+	newMarker := vaultMarker{
+		Revision:  1,
+		CreatedAt: nowStr,
+		UpdatedAt: nowStr,
+	}
+	if srcMarker != nil {
+		if srcMarker.Revision > 0 {
+			newMarker.Revision = srcMarker.Revision
+		}
+		if srcMarker.CreatedAt != "" {
+			newMarker.CreatedAt = srcMarker.CreatedAt
+		}
+	}
+	markerData, err := json.Marshal(newMarker)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to encode target vault marker")
+		return
+	}
+	if _, err := rt.store.Put(r.Context(), targetPrefix+VaultMarkerName, bytes.NewReader(markerData), int64(len(markerData)), "application/json", nil); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to create target vault marker")
+		return
+	}
+
+	// Phase 3: Delete source blobs now that target is complete.
+	for _, srcKey := range srcKeys {
+		if err := rt.store.Delete(r.Context(), srcKey); err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to clean up source vault objects")
+			return
+		}
+	}
+
+	WriteJSON(w, http.StatusOK, VaultInfo{
+		ID:        newID,
+		CreatedAt: newMarker.CreatedAt,
 	})
 }

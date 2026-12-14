@@ -35,6 +35,19 @@ type VaultStateResponse struct {
 	CreatedAt string `json:"createdAt,omitempty"`
 }
 
+// VaultStatsResponse describes object count and storage usage for a vault.
+type VaultStatsResponse struct {
+	ID           string `json:"id"`
+	ObjectCount  int64  `json:"objectCount"`
+	TotalBytes   int64  `json:"totalBytes"`
+	LastModified string `json:"lastModified"`
+}
+
+// RenameVaultRequest is the JSON body accepted by POST /v1/vaults/{vaultId}/rename.
+type RenameVaultRequest struct {
+	NewID string `json:"newId"`
+}
+
 // ObjectEntity describes a stored vault object and its client/server timestamps.
 type ObjectEntity struct {
 	Key      string `json:"key"`
