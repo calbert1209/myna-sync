@@ -27,6 +27,66 @@ type CreateVaultRequest struct {
 	ID string `json:"id"`
 }
 
+// VaultStateResponse describes the lightweight revision state of a vault.
+type VaultStateResponse struct {
+	VaultID   string `json:"vaultId"`
+	Revision  int64  `json:"revision"`
+	UpdatedAt string `json:"updatedAt"`
+	CreatedAt string `json:"createdAt,omitempty"`
+}
+
+// VaultStatsResponse describes object count and storage usage for a vault.
+type VaultStatsResponse struct {
+	ID           string `json:"id"`
+	ObjectCount  int64  `json:"objectCount"`
+	TotalBytes   int64  `json:"totalBytes"`
+	LastModified string `json:"lastModified"`
+}
+
+// RenameVaultRequest is the JSON body accepted by POST /v1/vaults/{vaultId}/rename.
+type RenameVaultRequest struct {
+	NewID string `json:"newId"`
+}
+
+// VersionInfo describes a single archived historical snapshot of an object.
+type VersionInfo struct {
+	VersionID string `json:"versionId"`
+	Key       string `json:"key"`
+	Size      int64  `json:"size"`
+	ETag      string `json:"etag"`
+	CreatedAt string `json:"createdAt"`
+	MTimeCli  int64  `json:"mtimeCli"`
+	CTimeCli  int64  `json:"ctimeCli"`
+}
+
+// ListVersionsResponse is returned by GET /v1/vaults/{vaultId}/versions.
+type ListVersionsResponse struct {
+	Key      string        `json:"key"`
+	Versions []VersionInfo `json:"versions"`
+}
+
+// TrashItem describes a soft-deleted object in the vault's _trash/ prefix.
+type TrashItem struct {
+	TrashID   string `json:"trashId"`
+	Key       string `json:"key"`
+	Size      int64  `json:"size"`
+	ETag      string `json:"etag"`
+	DeletedAt string `json:"deletedAt"`
+	MTimeCli  int64  `json:"mtimeCli"`
+	CTimeCli  int64  `json:"ctimeCli"`
+}
+
+// ListTrashResponse is returned by GET /v1/vaults/{vaultId}/trash.
+type ListTrashResponse struct {
+	Items []TrashItem `json:"items"`
+}
+
+// RestoreTrashRequest is the JSON body accepted by POST /v1/vaults/{vaultId}/trash/restore.
+type RestoreTrashRequest struct {
+	Key     string `json:"key"`
+	TrashID string `json:"trashId,omitempty"`
+}
+
 // ObjectEntity describes a stored vault object and its client/server timestamps.
 type ObjectEntity struct {
 	Key      string `json:"key"`

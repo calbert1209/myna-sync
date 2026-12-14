@@ -71,9 +71,44 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export interface VaultStateInfo {
+  notModified: boolean;
+  vaultId: string;
+  revision?: number;
+  etag?: string;
+  updatedAt?: string;
+}
+
 export interface VaultInfo {
   id: string;
   createdAt: string;
+}
+
+export interface VaultStats {
+  id: string;
+  objectCount: number;
+  totalBytes: number;
+  lastModified: string;
+}
+
+export interface RemoteVersionInfo {
+  versionId: string;
+  key: string;
+  size: number;
+  etag?: string;
+  createdAt: string;
+  mtimeCli?: number;
+  ctimeCli?: number;
+}
+
+export interface RemoteTrashItem {
+  trashId: string;
+  key: string;
+  size: number;
+  etag?: string;
+  deletedAt: string;
+  mtimeCli?: number;
+  ctimeCli?: number;
 }
 
 export interface ProfileAndVaults {
@@ -447,6 +482,156 @@ export class FakeFsRemote extends FakeFs {
       method: "DELETE",
       allowedStatuses: [204],
     });
+  }
+
+  /**
+   * Fetch object count and byte usage stats for a remote vault.
+   */
+  async getVaultStats(vaultId?: string): Promise<VaultStats> {
+    const targetVaultId =
+      vaultId?.trim() ||
+      this.activeVaultId ||
+      this.configuredVaultId ||
+      "default";
+    const encodedVault = encodeURIComponent(targetVaultId);
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/stats`, {
+      method: "GET",
+    });
+    const data = parseJsonResponse<Partial<VaultStats>>(rsp);
+    return {
+      id: data.id ?? targetVaultId,
+      objectCount: typeof data.objectCount === "number" ? data.objectCount : 0,
+      totalBytes: typeof data.totalBytes === "number" ? data.totalBytes : 0,
+      lastModified: data.lastModified ?? "",
+    };
+  }
+
+  /**
+   * Rename a remote vault to a new unused vault ID.
+   */
+  async renameVault(vaultId: string, newVaultId: string): Promise<VaultInfo> {
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/rename`, {
+      method: "POST",
+      contentType: "application/json",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ newId: newVaultId }),
+    });
+    const data = parseJsonResponse<Partial<VaultInfo>>(rsp);
+    if (this.activeVaultId === vaultId) {
+      this.activeVaultId = data.id ?? newVaultId;
+    }
+    return {
+      id: data.id ?? newVaultId,
+      createdAt: data.createdAt ?? "",
+    };
+  }
+
+  /**
+   * List archived historical versions for a remote object key.
+   */
+  async listVersions(remoteKey: string): Promise<RemoteVersionInfo[]> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(
+      `/v1/vaults/${encodedVault}/versions?key=${encodeURIComponent(remoteKey)}`,
+      { method: "GET" }
+    );
+    const data = parseJsonResponse<{ versions?: RemoteVersionInfo[] }>(rsp);
+    return data.versions ?? [];
+  }
+
+  /**
+   * Download the raw bytes of a specific historical object version.
+   */
+  async getVersionContent(
+    remoteKey: string,
+    versionId: string
+  ): Promise<ArrayBuffer> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(
+      `/v1/vaults/${encodedVault}/versions/content?key=${encodeURIComponent(
+        remoteKey
+      )}&versionId=${encodeURIComponent(versionId)}`,
+      { method: "GET" }
+    );
+    return rsp.arrayBuffer;
+  }
+
+  /**
+   * List soft-deleted objects in the vault's remote trash.
+   */
+  async listTrash(): Promise<RemoteTrashItem[]> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/trash`, {
+      method: "GET",
+    });
+    const data = parseJsonResponse<{ items?: RemoteTrashItem[] }>(rsp);
+    return data.items ?? [];
+  }
+
+  /**
+   * Restore a soft-deleted object from remote trash back to live storage.
+   */
+  async restoreFromTrash(remoteKey: string, trashId?: string): Promise<void> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    await this.doRequest(`/v1/vaults/${encodedVault}/trash/restore`, {
+      method: "POST",
+      contentType: "application/json",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: remoteKey,
+        ...(trashId ? { trashId } : {}),
+      }),
+    });
+  }
+
+  /**
+   * Fetch the lightweight vault revision/ETag state for change detection.
+   */
+  async getVaultState(ifNoneMatchEtag?: string): Promise<VaultStateInfo> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const headers: Record<string, string> = {};
+    if (ifNoneMatchEtag) {
+      headers["If-None-Match"] = ifNoneMatchEtag;
+    }
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/state`, {
+      method: "GET",
+      headers,
+      allowedStatuses: [304, 404],
+    });
+    if (rsp.status === 304) {
+      return {
+        notModified: true,
+        vaultId,
+        etag: ifNoneMatchEtag,
+      };
+    }
+    if (rsp.status === 404) {
+      return {
+        notModified: false,
+        vaultId,
+      };
+    }
+    const data = parseJsonResponse<{
+      vaultId?: string;
+      revision?: number;
+      updatedAt?: string;
+    }>(rsp);
+    const etag = getHeader(rsp.headers, "ETag");
+    return {
+      notModified: false,
+      vaultId: data.vaultId ?? vaultId,
+      revision: typeof data.revision === "number" ? data.revision : undefined,
+      etag:
+        etag ??
+        (typeof data.revision === "number" ? `"${data.revision}"` : undefined),
+      updatedAt: data.updatedAt,
+    };
   }
 
   async ensureVault(): Promise<string> {

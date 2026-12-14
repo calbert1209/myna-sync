@@ -1,5 +1,6 @@
 import {
   type App,
+  type ButtonComponent,
   type DropdownComponent,
   Modal,
   Notice,
@@ -51,6 +52,7 @@ export interface MynaSyncPluginLike extends Plugin {
     options?: { bypassModifyProtection?: boolean }
   ): Promise<void>;
   rescheduleAutoSync(intervalMs: number): void;
+  onSyncOnEditSettingsChanged?(): void;
   setStatusBarVisible?(visible: boolean): void;
   updateLastSyncMsg(
     s: SyncTriggerSourceType | undefined,
@@ -198,6 +200,195 @@ export class CreateVaultModal extends Modal {
       new Notice(errMsg);
       return false;
     }
+  }
+
+  onClose(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+  }
+}
+
+export function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let unitIdx = 0;
+  while (value >= 1024 && unitIdx < units.length - 1) {
+    value /= 1024;
+    unitIdx++;
+  }
+  return unitIdx === 0
+    ? `${Math.round(value)} B`
+    : `${value.toFixed(1)} ${units[unitIdx]}`;
+}
+
+export interface ManageVaultResult {
+  action: "renamed" | "deleted";
+  oldVaultId: string;
+  newVaultId?: string;
+}
+
+export class ManageVaultModal extends Modal {
+  readonly plugin: MynaSyncPluginLike;
+  readonly vaultId: string;
+  readonly onCompleted?: (result: ManageVaultResult) => void | Promise<void>;
+  private renameInput = "";
+  private deleteConfirmInput = "";
+
+  constructor(
+    app: App,
+    plugin: MynaSyncPluginLike,
+    vaultId: string,
+    onCompleted?: (result: ManageVaultResult) => void | Promise<void>
+  ) {
+    super(app);
+    this.plugin = plugin;
+    this.vaultId = vaultId;
+    this.onCompleted = onCompleted;
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass?.("myna-sync-manage-vault-modal");
+
+    contentEl.createEl("h2", {
+      text: `Manage Vault: ${this.vaultId}`,
+    });
+
+    const errorEl = contentEl.createEl("p", {
+      cls: "myna-sync-modal-error mod-warning",
+    });
+
+    const setError = (msg: string) => {
+      if (errorEl && typeof errorEl.setText === "function") {
+        errorEl.setText(msg);
+      }
+    };
+
+    const getRemoteClient = (): FakeFsRemote => {
+      const resolved = resolveRuntimeSecrets(
+        this.app.secretStorage,
+        this.plugin.settings
+      );
+      const remoteCfg = ensureRemoteConfig(resolved);
+      if (!remoteCfg.endpointUrl?.trim() || !remoteCfg.authToken?.trim()) {
+        throw new Error(
+          "Configure Remote Endpoint URL and Access Token before managing vaults."
+        );
+      }
+      return new FakeFsRemote(remoteCfg);
+    };
+
+    // Rename section
+    contentEl.createEl("h3", { text: "Rename Vault" });
+    new Setting(contentEl)
+      .setName("New vault ID")
+      .setDesc(
+        "Letters, numbers, underscores, and hyphens only (1-64 chars). Copies all objects before removing the old vault."
+      )
+      .addText((text) => {
+        text
+          .setPlaceholder("new-vault-id")
+          .setValue(this.renameInput)
+          .onChange((val) => {
+            this.renameInput = val.trim();
+          });
+      })
+      .addButton((button) => {
+        button.setButtonText("Rename").setCta();
+        button.onClick(async () => {
+          const newId = this.renameInput.trim();
+          if (!VAULT_ID_PATTERN.test(newId)) {
+            setError(
+              "Invalid vault ID: use 1-64 letters, numbers, underscores, or hyphens."
+            );
+            return;
+          }
+          if (newId === this.vaultId) {
+            setError("New vault ID must differ from the current vault ID.");
+            return;
+          }
+          setError("");
+          try {
+            const client = getRemoteClient();
+            const renamed = await client.renameVault(this.vaultId, newId);
+            const finalId = renamed.id || newId;
+            ensureRemoteConfig(this.plugin.settings).vaultId = finalId;
+            await this.plugin.saveSettings();
+            new Notice(`Renamed vault "${this.vaultId}" to "${finalId}".`);
+            await this.onCompleted?.({
+              action: "renamed",
+              oldVaultId: this.vaultId,
+              newVaultId: finalId,
+            });
+            this.close();
+          } catch (err) {
+            const msg = `${err}`;
+            setError(msg);
+            new Notice(msg);
+          }
+        });
+      });
+
+    // Delete section
+    contentEl.createEl("h3", { text: "Delete Vault" });
+    let deleteBtn: ButtonComponent | undefined;
+
+    new Setting(contentEl)
+      .setName(`Type "${this.vaultId}" to confirm deletion`)
+      .setDesc(
+        "Permanently deletes this remote vault and all its synced objects, and clears local sync state."
+      )
+      .addText((text) => {
+        text
+          .setPlaceholder(this.vaultId)
+          .setValue(this.deleteConfirmInput)
+          .onChange((val) => {
+            this.deleteConfirmInput = val.trim();
+            const matches = this.deleteConfirmInput === this.vaultId;
+            deleteBtn?.setDisabled(!matches);
+            if (deleteBtn?.buttonEl) {
+              deleteBtn.buttonEl.disabled = !matches;
+            }
+          });
+      })
+      .addButton((button) => {
+        deleteBtn = button;
+        button.setButtonText("Delete Vault").setWarning().setDisabled(true);
+        if (button.buttonEl) {
+          button.buttonEl.disabled = true;
+        }
+        button.onClick(async () => {
+          if (this.deleteConfirmInput.trim() !== this.vaultId) {
+            setError(`Type "${this.vaultId}" to confirm deletion.`);
+            return;
+          }
+          setError("");
+          try {
+            const client = getRemoteClient();
+            await client.deleteVault(this.vaultId);
+            await clearAllPrevSyncRecordByVault(
+              this.plugin.db,
+              this.plugin.vaultRandomID
+            );
+            ensureRemoteConfig(this.plugin.settings).vaultId = "";
+            await this.plugin.saveSettings();
+            new Notice(`Deleted remote vault "${this.vaultId}".`);
+            await this.onCompleted?.({
+              action: "deleted",
+              oldVaultId: this.vaultId,
+            });
+            this.close();
+          } catch (err) {
+            const msg = `${err}`;
+            setError(msg);
+            new Notice(msg);
+          }
+        });
+      });
   }
 
   onClose(): void {
@@ -621,6 +812,58 @@ export class MynaSyncSettingTab extends PluginSettingTab {
     let vaultDropdown: DropdownComponent | undefined;
     let knownVaultIds: string[] = [];
     const currentVaultId = remote.vaultId?.trim() || "default";
+    const vaultStatsContainer: { el?: HTMLDivElement } = {};
+
+    const setVaultStatsText = (text: string) => {
+      if (
+        vaultStatsContainer.el &&
+        typeof vaultStatsContainer.el.setText === "function"
+      ) {
+        vaultStatsContainer.el.setText(text);
+      }
+    };
+
+    const refreshVaultStats = async (targetVaultId?: string) => {
+      const vaultId = (
+        targetVaultId ??
+        ensureRemoteConfig(this.plugin.settings).vaultId ??
+        ""
+      ).trim();
+      if (!vaultId) {
+        setVaultStatsText("No remote vault selected");
+        return;
+      }
+      const cfg = ensureRemoteConfig(this.plugin.settings);
+      if (!cfg.endpointUrl?.trim()) {
+        setVaultStatsText("");
+        return;
+      }
+      setVaultStatsText("Loading vault usage…");
+      try {
+        const resolved = resolveRuntimeSecrets(
+          this.app.secretStorage,
+          this.plugin.settings
+        );
+        const remoteCfg = ensureRemoteConfig(resolved);
+        if (!remoteCfg.authToken?.trim()) {
+          setVaultStatsText("");
+          return;
+        }
+        const client = new FakeFsRemote(remoteCfg);
+        const stats = await client.getVaultStats(vaultId);
+        if (isStaleRender()) {
+          return;
+        }
+        const unit = stats.objectCount === 1 ? "file" : "files";
+        setVaultStatsText(
+          `${stats.objectCount} ${unit} • ${formatByteSize(stats.totalBytes)}`
+        );
+      } catch {
+        if (!isStaleRender()) {
+          setVaultStatsText("Usage stats unavailable");
+        }
+      }
+    };
 
     const refreshVaults = async (preferredVaultId?: string) => {
       if (isStaleRender()) {
@@ -749,6 +992,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
           "connected",
           `Connected as ${profile.userId} • Max file: ${maxFileLabel} • ${profile.vaults.length} vault(s)`
         );
+        void refreshVaultStats(selected);
         return true;
       } catch (err) {
         if (isStaleRender()) {
@@ -809,8 +1053,10 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         vaultDropdown = dropdown;
         setVaultDropdownOptions(dropdown, knownVaultIds, currentVaultId);
         dropdown.onChange(async (val) => {
-          ensureRemoteConfig(this.plugin.settings).vaultId = val.trim();
+          const nextId = val.trim();
+          ensureRemoteConfig(this.plugin.settings).vaultId = nextId;
           await this.plugin.saveSettings();
+          void refreshVaultStats(nextId);
         });
       })
       .addButton((button) => {
@@ -818,6 +1064,7 @@ export class MynaSyncSettingTab extends PluginSettingTab {
         button.onClick(async () => {
           try {
             await refreshVaults();
+            void refreshVaultStats();
           } catch (err) {
             new Notice(t("settings_remote_connect_fail"));
             new Notice(`${err}`);
@@ -837,9 +1084,53 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             } catch {
               // Dropdown already reflects the newly created vault ID.
             }
+            void refreshVaultStats(createdId);
           }).open();
         });
+      })
+      .addButton((button) => {
+        button.setButtonText("Manage Vault");
+        button.onClick(() => {
+          const activeVaultId =
+            ensureRemoteConfig(this.plugin.settings).vaultId?.trim() ||
+            "default";
+          new ManageVaultModal(
+            this.app,
+            this.plugin,
+            activeVaultId,
+            async (res) => {
+              if (res.action === "renamed" && res.newVaultId) {
+                knownVaultIds = Array.from(
+                  new Set([
+                    ...knownVaultIds.filter((id) => id !== res.oldVaultId),
+                    res.newVaultId,
+                  ])
+                );
+                if (vaultDropdown) {
+                  setVaultDropdownOptions(
+                    vaultDropdown,
+                    knownVaultIds,
+                    res.newVaultId
+                  );
+                }
+                void refreshVaultStats(res.newVaultId);
+              } else if (res.action === "deleted") {
+                knownVaultIds = knownVaultIds.filter(
+                  (id) => id !== res.oldVaultId
+                );
+                if (vaultDropdown) {
+                  setVaultDropdownOptions(vaultDropdown, knownVaultIds, "");
+                }
+                setVaultStatsText("No remote vault selected");
+              }
+            }
+          ).open();
+        });
       });
+
+    vaultStatsContainer.el = remoteDiv.createEl("div", {
+      cls: "myna-sync-vault-stats",
+    });
 
     new Setting(remoteDiv)
       .setName("Link another device")
@@ -1005,6 +1296,48 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
             this.plugin.rescheduleAutoSync(realVal);
           });
+      });
+
+    new Setting(basicDiv)
+      .setName("Sync on edit")
+      .setDesc(
+        "Automatically sync after creating, modifying, deleting, or renaming notes (and flush pending edits when backgrounding)."
+      )
+      .addToggle((toggle) => {
+        if (toggle.toggleEl) {
+          toggle.toggleEl.dataset.setting = "sync-on-edit-enabled";
+        }
+        toggle
+          .setValue(this.plugin.settings.syncOnEditEnabled === true)
+          .onChange(async (val) => {
+            this.plugin.settings.syncOnEditEnabled = val;
+            await this.plugin.saveSettings();
+            this.plugin.onSyncOnEditSettingsChanged?.();
+          });
+      });
+
+    new Setting(basicDiv)
+      .setName("Sync on edit delay")
+      .setDesc("Quiet window after the last edit before triggering auto-sync.")
+      .addDropdown((dropdown) => {
+        if (dropdown.selectEl) {
+          dropdown.selectEl.dataset.setting = "sync-on-edit-delay";
+        }
+        dropdown.addOption("5000", "5 seconds");
+        dropdown.addOption("15000", "15 seconds");
+        dropdown.addOption("30000", "30 seconds");
+        const curDelay = this.plugin.settings.syncOnEditDelayMs ?? 15000;
+        if (![5000, 15000, 30000].includes(curDelay)) {
+          dropdown.addOption(`${curDelay}`, `${curDelay} ms`);
+        }
+        dropdown.setValue(`${curDelay}`).onChange(async (val: string) => {
+          const parsed = Number.parseInt(val, 10);
+          if (Number.isFinite(parsed) && parsed > 0) {
+            this.plugin.settings.syncOnEditDelayMs = parsed;
+            await this.plugin.saveSettings();
+            this.plugin.onSyncOnEditSettingsChanged?.();
+          }
+        });
       });
 
     new Setting(basicDiv)
@@ -1518,6 +1851,88 @@ export class MynaSyncSettingTab extends PluginSettingTab {
             });
         });
     }
+
+    //////////////////////////////////////////////////
+    // below for Vault Configuration Sync
+    //////////////////////////////////////////////////
+
+    const configSyncDiv = createCollapsibleSection(
+      containerEl,
+      "Vault Configuration Sync"
+    );
+
+    configSyncDiv.createEl("p", {
+      text: "Selectively sync Obsidian configuration categories. Volatile workspace state (workspace.json, workspace-mobile.json) and myna-sync/data.json are always excluded. Plugin or theme updates may require an Obsidian reload.",
+      cls: "setting-item-description",
+    });
+
+    const ensureConfigSync = () => {
+      if (!this.plugin.settings.configSync) {
+        this.plugin.settings.configSync = {
+          appearanceAndThemes: false,
+          hotkeysAndCoreSettings: false,
+          bookmarks: false,
+          communityPlugins: false,
+        };
+      }
+      return this.plugin.settings.configSync;
+    };
+
+    new Setting(configSyncDiv)
+      .setName("Appearance & Themes")
+      .setDesc("Sync appearance.json, themes/**, and CSS snippets/**.")
+      .addToggle((toggle) => {
+        toggle
+          .setValue(
+            this.plugin.settings.configSync?.appearanceAndThemes === true
+          )
+          .onChange(async (val) => {
+            ensureConfigSync().appearanceAndThemes = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(configSyncDiv)
+      .setName("Hotkeys & Core Settings")
+      .setDesc(
+        "Sync app.json, core-plugins.json, hotkeys.json, graph.json, and types.json."
+      )
+      .addToggle((toggle) => {
+        toggle
+          .setValue(
+            this.plugin.settings.configSync?.hotkeysAndCoreSettings === true
+          )
+          .onChange(async (val) => {
+            ensureConfigSync().hotkeysAndCoreSettings = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(configSyncDiv)
+      .setName("Bookmarks")
+      .setDesc("Sync bookmarks.json across devices.")
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.configSync?.bookmarks === true)
+          .onChange(async (val) => {
+            ensureConfigSync().bookmarks = val;
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(configSyncDiv)
+      .setName("Community Plugins")
+      .setDesc(
+        "Sync community-plugins.json and plugins/** (excluding myna-sync/data.json and cache/log files)."
+      )
+      .addToggle((toggle) => {
+        toggle
+          .setValue(this.plugin.settings.configSync?.communityPlugins === true)
+          .onChange(async (val) => {
+            ensureConfigSync().communityPlugins = val;
+            await this.plugin.saveSettings();
+          });
+      });
 
     //////////////////////////////////////////////////
     // below for debug

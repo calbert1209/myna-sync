@@ -57,13 +57,21 @@ import {
   ProtectModifyAbortModal,
   SyncCryptoErrorModal,
 } from "./settings";
-import { ProtectModifyAbortError, syncer } from "./sync";
+import {
+  ProtectModifyAbortError,
+  checkIsSkipItemOrNotByName,
+  syncer,
+} from "./sync";
 import {
   buildSyncActivityEntry,
   recordSyncActivityEntry,
 } from "./syncActivity";
 import { SyncActivityModal } from "./syncActivityModal";
 import { SyncPreviewModal } from "./syncPreviewModal";
+import {
+  RemoteTrashModal,
+  RemoteVersionHistoryModal,
+} from "./versionHistoryModal";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   remote: DEFAULT_REMOTE_CONFIG,
@@ -84,6 +92,8 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   pathFilterSyntax: "glob",
   syncPaused: false,
   pauseOnMeteredNetwork: false,
+  syncOnEditEnabled: false,
+  syncOnEditDelayMs: 15000,
   enableStatusBarInfo: true,
   deleteToWhere: "system",
   conflictAction: "keep_both",
@@ -92,6 +102,12 @@ export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   syncDirection: "bidirectional",
   enableMobileStatusBar: false,
   encryptionMethod: "openssl-base64",
+  configSync: {
+    appearanceAndThemes: false,
+    hotkeysAndCoreSettings: false,
+    bookmarks: false,
+    communityPlugins: false,
+  },
   profiler: DEFAULT_PROFILER_CONFIG,
 };
 
@@ -153,6 +169,18 @@ export class MynaSyncPlugin extends Plugin {
   currSyncMsg?: string;
   syncRibbon?: HTMLElement;
   autoRunIntervalID?: number;
+  editSyncDebounceTimerID?: number;
+  hasPendingEditSync = false;
+  hasLocalDirtyEventsSinceLastSync = false;
+  lastSyncWasShortCircuited = false;
+  private suppressVaultEventsUntilMs = 0;
+  private lastSyncedVaultState?: {
+    endpointUrl: string;
+    vaultId: string;
+    revision?: number;
+    etag?: string;
+    localFingerprint?: string;
+  };
   i18n!: I18n;
   vaultRandomID!: string;
   debugServerTemp?: string;
@@ -205,13 +233,56 @@ export class MynaSyncPlugin extends Plugin {
       this.app.vault.configDir,
       this.manifest.id,
       profiler,
-      resolvedSettings.deleteToWhere ?? "system"
+      resolvedSettings.deleteToWhere ?? "system",
+      resolvedSettings.configSync
     );
     const fsRemote = getClient(
       resolvedSettings,
       this.app.vault.getName(),
       async () => await this.saveSettings()
     );
+
+    if (
+      triggerSource === "auto" &&
+      !this.hasLocalDirtyEventsSinceLastSync &&
+      this.lastSyncedVaultState !== undefined &&
+      this.lastSyncedVaultState.localFingerprint ===
+        this.computeLocalVaultFingerprint() &&
+      fsRemote instanceof FakeFsRemote
+    ) {
+      const targetVaultId = resolvedSettings.remote.vaultId || "default";
+      if (
+        this.lastSyncedVaultState.endpointUrl === fsRemote.endpointUrl &&
+        this.lastSyncedVaultState.vaultId === targetVaultId
+      ) {
+        try {
+          const state = await fsRemote.getVaultState(
+            this.lastSyncedVaultState.etag
+          );
+          if (
+            state.notModified ||
+            (state.revision !== undefined &&
+              state.revision === this.lastSyncedVaultState.revision)
+          ) {
+            this.lastSyncWasShortCircuited = true;
+            const ts = Date.now();
+            await upsertLastSuccessSyncTimeByVault(
+              this.db,
+              this.vaultRandomID,
+              ts
+            );
+            this.updateLastSyncMsg(triggerSource, "not_syncing", ts, null);
+            return;
+          }
+        } catch (err) {
+          console.warn(
+            "Lightweight vault state check failed, falling back to full sync:",
+            err
+          );
+        }
+      }
+    }
+    this.lastSyncWasShortCircuited = false;
     const fsEncrypt = new FakeFsEncrypt(
       fsRemote,
       resolvedSettings.password ?? "",
@@ -415,6 +486,9 @@ export class MynaSyncPlugin extends Plugin {
 
     const markIsSyncingFunc = async (isSyncing: boolean) => {
       this.isSyncing = isSyncing;
+      if (!isSyncing) {
+        this.suppressVaultEventsUntilMs = Date.now() + 300;
+      }
     };
 
     const callbackSyncProcess = async (
@@ -524,6 +598,27 @@ export class MynaSyncPlugin extends Plugin {
 
     fsEncrypt.closeResources();
     (profiler as Profiler | undefined)?.clear();
+
+    if (syncRes.everythingOk && triggerSource !== "dry") {
+      this.hasLocalDirtyEventsSinceLastSync = false;
+      this.suppressVaultEventsUntilMs = Date.now() + 300;
+      if (fsRemote instanceof FakeFsRemote) {
+        try {
+          const state = await fsRemote.getVaultState();
+          if (state.revision !== undefined) {
+            this.lastSyncedVaultState = {
+              endpointUrl: fsRemote.endpointUrl,
+              vaultId: state.vaultId,
+              revision: state.revision,
+              etag: state.etag,
+              localFingerprint: this.computeLocalVaultFingerprint(),
+            };
+          }
+        } catch (err) {
+          console.warn("Failed to refresh vault revision state:", err);
+        }
+      }
+    }
 
     if (triggerSource !== "dry") {
       const durationMs = Date.now() - syncStartedAt;
@@ -672,6 +767,38 @@ export class MynaSyncPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "toggle-sync-on-edit",
+      name: "Toggle Sync on Edit",
+      icon: iconNameSyncWait,
+      callback: async () => {
+        await this.toggleSyncOnEdit();
+      },
+    });
+
+    this.addCommand({
+      id: "view-remote-version-history",
+      name: "View Remote Version History",
+      icon: iconNameLogs,
+      callback: () => {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile) {
+          new Notice("Open a note first to view its remote version history.");
+          return;
+        }
+        new RemoteVersionHistoryModal(this.app, this, activeFile.path).open();
+      },
+    });
+
+    this.addCommand({
+      id: "open-remote-trash",
+      name: "Open Remote Trash",
+      icon: iconNameLogs,
+      callback: () => {
+        new RemoteTrashModal(this.app, this).open();
+      },
+    });
+
     this.registerObsidianProtocolHandler(SETUP_PROTOCOL_ACTION, (params) => {
       this.handleSetupProtocol(params);
     });
@@ -679,9 +806,11 @@ export class MynaSyncPlugin extends Plugin {
     this.addSettingTab(new MynaSyncSettingTab(this.app, this));
 
     this.enableCheckingFileStat();
+    this.enableVersionHistoryFileMenu();
 
     this.enableAutoSyncIfSet();
     this.enableInitSyncIfSet();
+    this.enableSyncOnEditListeners();
 
     // record current plugin version
     await upsertPluginVersionByVault(
@@ -693,6 +822,7 @@ export class MynaSyncPlugin extends Plugin {
 
   async onunload() {
     console.info(`unloading plugin ${this.manifest.id}`);
+    this.cancelPendingEditSync();
     this.syncRibbon = undefined;
     if (this.appContainerObserver !== undefined) {
       this.appContainerObserver.disconnect();
@@ -776,8 +906,31 @@ export class MynaSyncPlugin extends Plugin {
     if (this.settings.syncPaused === undefined) {
       this.settings.syncPaused = false;
     }
+    if (this.settings.syncOnEditEnabled === undefined) {
+      this.settings.syncOnEditEnabled = false;
+    }
+    if (
+      this.settings.syncOnEditDelayMs === undefined ||
+      !Number.isFinite(this.settings.syncOnEditDelayMs) ||
+      this.settings.syncOnEditDelayMs <= 0
+    ) {
+      this.settings.syncOnEditDelayMs = 15000;
+    }
     if (this.settings.pauseOnMeteredNetwork === undefined) {
       this.settings.pauseOnMeteredNetwork = false;
+    }
+    if (this.settings.configSync === undefined) {
+      this.settings.configSync = {
+        appearanceAndThemes: false,
+        hotkeysAndCoreSettings: false,
+        bookmarks: false,
+        communityPlugins: false,
+      };
+    } else {
+      this.settings.configSync.appearanceAndThemes ??= false;
+      this.settings.configSync.hotkeysAndCoreSettings ??= false;
+      this.settings.configSync.bookmarks ??= false;
+      this.settings.configSync.communityPlugins ??= false;
     }
     if (this.settings.profiler === undefined) {
       this.settings.profiler = cloneDeep(DEFAULT_PROFILER_CONFIG);
@@ -878,6 +1031,149 @@ export class MynaSyncPlugin extends Plugin {
     }
   }
 
+  cancelPendingEditSync() {
+    if (this.editSyncDebounceTimerID !== undefined) {
+      window.clearTimeout(this.editSyncDebounceTimerID);
+      this.editSyncDebounceTimerID = undefined;
+    }
+    this.hasPendingEditSync = false;
+  }
+
+  onSyncOnEditSettingsChanged() {
+    if (this.settings.syncOnEditEnabled !== true) {
+      this.cancelPendingEditSync();
+      return;
+    }
+    if (this.hasPendingEditSync) {
+      this.scheduleEditSyncDebounce();
+    }
+  }
+
+  async toggleSyncOnEdit() {
+    this.settings.syncOnEditEnabled = !(
+      this.settings.syncOnEditEnabled === true
+    );
+    await this.saveSettings();
+    this.onSyncOnEditSettingsChanged();
+    new Notice(
+      this.settings.syncOnEditEnabled
+        ? "Sync on edit enabled"
+        : "Sync on edit disabled"
+    );
+  }
+
+  private computeLocalVaultFingerprint(): string {
+    const files = this.app?.vault?.getFiles?.() ?? [];
+    return files
+      .map((f) => `${f.path}:${f.stat?.mtime ?? 0}:${f.stat?.size ?? 0}`)
+      .sort()
+      .join("|");
+  }
+
+  private shouldIgnoreEditPath(filePath: string): boolean {
+    const res = checkIsSkipItemOrNotByName(
+      filePath,
+      this.settings.syncUnderscoreItems ?? false,
+      this.app.vault.configDir,
+      this.settings.ignorePaths ?? [],
+      this.settings.onlyAllowPaths ?? [],
+      this.settings.pathFilterSyntax ?? "glob",
+      this.settings.configSync
+    );
+    return res.finalIsIgnored;
+  }
+
+  handleVaultEditEvent(filePath: string) {
+    if (this.isSyncing || Date.now() < this.suppressVaultEventsUntilMs) {
+      return;
+    }
+    if (this.shouldIgnoreEditPath(filePath)) {
+      return;
+    }
+    this.hasLocalDirtyEventsSinceLastSync = true;
+    if (this.settings.syncOnEditEnabled !== true) {
+      return;
+    }
+    this.scheduleEditSyncDebounce();
+  }
+
+  private scheduleEditSyncDebounce() {
+    if (this.editSyncDebounceTimerID !== undefined) {
+      window.clearTimeout(this.editSyncDebounceTimerID);
+      this.editSyncDebounceTimerID = undefined;
+    }
+    this.hasPendingEditSync = true;
+    const delayMs =
+      this.settings.syncOnEditDelayMs !== undefined &&
+      this.settings.syncOnEditDelayMs > 0
+        ? this.settings.syncOnEditDelayMs
+        : 15000;
+    this.editSyncDebounceTimerID = window.setTimeout(() => {
+      this.editSyncDebounceTimerID = undefined;
+      void this.triggerEditSync();
+    }, delayMs);
+  }
+
+  private async triggerEditSync() {
+    if (this.settings.syncOnEditEnabled !== true) {
+      this.hasPendingEditSync = false;
+      return;
+    }
+    if (this.isSyncing) {
+      // Wait for the active sync to finish and retry on next debounce window.
+      this.scheduleEditSyncDebounce();
+      return;
+    }
+    this.hasPendingEditSync = false;
+    await this.syncRun("auto");
+  }
+
+  async flushPendingEditSync() {
+    if (
+      this.settings.syncOnEditEnabled !== true ||
+      this.settings.syncPaused === true ||
+      this.isSyncing
+    ) {
+      return;
+    }
+    if (!this.hasPendingEditSync && !this.hasLocalDirtyEventsSinceLastSync) {
+      return;
+    }
+    this.cancelPendingEditSync();
+    await this.syncRun("auto");
+  }
+
+  enableSyncOnEditListeners() {
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.vault.on("create", (file) => {
+          this.handleVaultEditEvent(file.path);
+        })
+      );
+      this.registerEvent(
+        this.app.vault.on("modify", (file) => {
+          this.handleVaultEditEvent(file.path);
+        })
+      );
+      this.registerEvent(
+        this.app.vault.on("delete", (file) => {
+          this.handleVaultEditEvent(file.path);
+        })
+      );
+      this.registerEvent(
+        this.app.vault.on("rename", (file, oldPath) => {
+          this.handleVaultEditEvent(oldPath);
+          this.handleVaultEditEvent(file.path);
+        })
+      );
+      this.registerDomEvent(document, "visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+          void this.flushPendingEditSync();
+        }
+      });
+    });
+  }
+
   enableAutoSyncIfSet() {
     const intervalMs = this.settings.autoRunEveryMilliseconds;
     if (intervalMs !== undefined && intervalMs !== null && intervalMs > 0) {
@@ -906,6 +1202,26 @@ export class MynaSyncPlugin extends Plugin {
       if (Platform.isMobile && this.settings.enableMobileStatusBar) {
         this.appContainerObserver = changeMobileStatusBar("enable");
       }
+    });
+  }
+
+  enableVersionHistoryFileMenu() {
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.workspace.on("file-menu", (menu, file) => {
+          if (file instanceof TFolder) {
+            return;
+          }
+          menu.addItem((item) => {
+            item
+              .setTitle("View Remote Version History")
+              .setIcon("history")
+              .onClick(() => {
+                new RemoteVersionHistoryModal(this.app, this, file.path).open();
+              });
+          });
+        })
+      );
     });
   }
 

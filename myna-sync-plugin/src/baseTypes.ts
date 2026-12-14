@@ -42,6 +42,13 @@ export interface ProfilerConfig {
   recordSize?: boolean;
 }
 
+export interface ConfigSyncSettings {
+  appearanceAndThemes?: boolean;
+  hotkeysAndCoreSettings?: boolean;
+  bookmarks?: boolean;
+  communityPlugins?: boolean;
+}
+
 export interface MynaSyncPluginSettings {
   remote: RemoteConfig;
 
@@ -67,6 +74,8 @@ export interface MynaSyncPluginSettings {
   pathFilterSyntax?: PathFilterSyntaxType;
   syncPaused?: boolean;
   pauseOnMeteredNetwork?: boolean;
+  syncOnEditEnabled?: boolean;
+  syncOnEditDelayMs?: number;
   enableStatusBarInfo?: boolean;
   deleteToWhere?: "system" | "obsidian";
   conflictAction?: ConflictActionType;
@@ -77,6 +86,8 @@ export interface MynaSyncPluginSettings {
   enableMobileStatusBar?: boolean;
 
   encryptionMethod?: CipherMethodType;
+
+  configSync?: ConfigSyncSettings;
 
   profiler?: ProfilerConfig;
 

@@ -79,6 +79,8 @@ func main() {
 	authFailRate := envInt("AUTH_FAIL_RATE_PER_MIN", defaultAuthFailRatePerMin)
 	authFailBurst := envInt("AUTH_FAIL_BURST", defaultAuthFailBurst)
 	logHealthchecks := envBool("LOG_HEALTHCHECKS", false)
+	trashRetentionDays := envInt("VAULT_TRASH_RETENTION_DAYS", 30)
+	maxVersions := envInt("VAULT_MAX_VERSIONS", 10)
 
 	revocations := auth.NewRevocationChecker(newStoreObjectReader(store), defaultRevocationCacheTTL)
 	authenticator := auth.NewHMACAuthenticator([]byte(authSecret), revocations)
@@ -90,6 +92,8 @@ func main() {
 		api.WithAuthFailureRateLimit(authFailRate, authFailBurst),
 		api.WithAccessLogger(log.Default()),
 		api.WithLogHealthchecks(logHealthchecks),
+		api.WithTrashRetentionDays(trashRetentionDays),
+		api.WithMaxVersions(maxVersions),
 	)
 
 	listenAddr := serverListenAddr(os.Getenv("BIND_HOST"), os.Getenv("PORT"))
