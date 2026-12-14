@@ -68,6 +68,10 @@ import {
 } from "./syncActivity";
 import { SyncActivityModal } from "./syncActivityModal";
 import { SyncPreviewModal } from "./syncPreviewModal";
+import {
+  RemoteTrashModal,
+  RemoteVersionHistoryModal,
+} from "./versionHistoryModal";
 
 export const DEFAULT_SETTINGS: MynaSyncPluginSettings = {
   remote: DEFAULT_REMOTE_CONFIG,
@@ -761,6 +765,29 @@ export class MynaSyncPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "view-remote-version-history",
+      name: "View Remote Version History",
+      icon: iconNameLogs,
+      callback: () => {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile) {
+          new Notice("Open a note first to view its remote version history.");
+          return;
+        }
+        new RemoteVersionHistoryModal(this.app, this, activeFile.path).open();
+      },
+    });
+
+    this.addCommand({
+      id: "open-remote-trash",
+      name: "Open Remote Trash",
+      icon: iconNameLogs,
+      callback: () => {
+        new RemoteTrashModal(this.app, this).open();
+      },
+    });
+
     this.registerObsidianProtocolHandler(SETUP_PROTOCOL_ACTION, (params) => {
       this.handleSetupProtocol(params);
     });
@@ -768,6 +795,7 @@ export class MynaSyncPlugin extends Plugin {
     this.addSettingTab(new MynaSyncSettingTab(this.app, this));
 
     this.enableCheckingFileStat();
+    this.enableVersionHistoryFileMenu();
 
     this.enableAutoSyncIfSet();
     this.enableInitSyncIfSet();
@@ -1141,6 +1169,26 @@ export class MynaSyncPlugin extends Plugin {
       if (Platform.isMobile && this.settings.enableMobileStatusBar) {
         this.appContainerObserver = changeMobileStatusBar("enable");
       }
+    });
+  }
+
+  enableVersionHistoryFileMenu() {
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.workspace.on("file-menu", (menu, file) => {
+          if (file instanceof TFolder) {
+            return;
+          }
+          menu.addItem((item) => {
+            item
+              .setTitle("View Remote Version History")
+              .setIcon("history")
+              .onClick(() => {
+                new RemoteVersionHistoryModal(this.app, this, file.path).open();
+              });
+          });
+        })
+      );
     });
   }
 

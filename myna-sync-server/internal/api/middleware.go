@@ -27,11 +27,13 @@ func requestLogMetaFromContext(ctx context.Context) *requestLogMeta {
 }
 
 type routerConfig struct {
-	trustProxyHeaders bool
-	authFailRate      int
-	authFailBurst     int
-	accessLogger      *log.Logger
-	logHealthchecks   bool
+	trustProxyHeaders  bool
+	authFailRate       int
+	authFailBurst      int
+	accessLogger       *log.Logger
+	logHealthchecks    bool
+	trashRetentionDays *int
+	maxVersions        *int
 }
 
 // RouterOption configures optional HTTP hardening and observability behavior on NewRouter.
@@ -64,6 +66,20 @@ func WithAccessLogger(logger *log.Logger) RouterOption {
 func WithLogHealthchecks(enabled bool) RouterOption {
 	return func(c *routerConfig) {
 		c.logHealthchecks = enabled
+	}
+}
+
+// WithTrashRetentionDays sets the retention period (in days) for _trash/ objects.
+func WithTrashRetentionDays(days int) RouterOption {
+	return func(c *routerConfig) {
+		c.trashRetentionDays = &days
+	}
+}
+
+// WithMaxVersions sets the maximum number of _history/ snapshots retained per object key.
+func WithMaxVersions(max int) RouterOption {
+	return func(c *routerConfig) {
+		c.maxVersions = &max
 	}
 }
 

@@ -549,4 +549,43 @@ export class FakeFsEncrypt extends FakeFs {
   allowEmptyFile(): boolean {
     return true;
   }
+
+  /**
+   * Resolve the remote (possibly encrypted) key for a local vault path.
+   */
+  async resolveRemoteKey(localPath: string): Promise<string> {
+    if (this.isPasswordEmpty()) {
+      return localPath;
+    }
+    if (!this.cacheMapOrigToEnc[localPath]) {
+      await this.walk();
+    }
+    return (
+      this.cacheMapOrigToEnc[localPath] ?? (await this._encryptName(localPath))
+    );
+  }
+
+  /**
+   * Decrypt raw bytes downloaded from remote history/trash.
+   */
+  async decryptContent(buf: ArrayBuffer): Promise<ArrayBuffer> {
+    return await this._decryptContent(buf);
+  }
+
+  /**
+   * Best-effort decrypt of a remote key name; returns ok: false on password mismatch.
+   */
+  async tryDecryptName(
+    remoteKey: string
+  ): Promise<{ ok: boolean; decryptedKey: string }> {
+    if (this.isPasswordEmpty()) {
+      return { ok: true, decryptedKey: remoteKey };
+    }
+    try {
+      const decryptedKey = await this._decryptName(remoteKey);
+      return { ok: true, decryptedKey };
+    } catch {
+      return { ok: false, decryptedKey: remoteKey };
+    }
+  }
 }

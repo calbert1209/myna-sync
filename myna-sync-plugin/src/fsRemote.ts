@@ -91,6 +91,26 @@ export interface VaultStats {
   lastModified: string;
 }
 
+export interface RemoteVersionInfo {
+  versionId: string;
+  key: string;
+  size: number;
+  etag?: string;
+  createdAt: string;
+  mtimeCli?: number;
+  ctimeCli?: number;
+}
+
+export interface RemoteTrashItem {
+  trashId: string;
+  key: string;
+  size: number;
+  etag?: string;
+  deletedAt: string;
+  mtimeCli?: number;
+  ctimeCli?: number;
+}
+
 export interface ProfileAndVaults {
   userId: string;
   maxFileMB?: number;
@@ -505,6 +525,68 @@ export class FakeFsRemote extends FakeFs {
       id: data.id ?? newVaultId,
       createdAt: data.createdAt ?? "",
     };
+  }
+
+  /**
+   * List archived historical versions for a remote object key.
+   */
+  async listVersions(remoteKey: string): Promise<RemoteVersionInfo[]> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(
+      `/v1/vaults/${encodedVault}/versions?key=${encodeURIComponent(remoteKey)}`,
+      { method: "GET" }
+    );
+    const data = parseJsonResponse<{ versions?: RemoteVersionInfo[] }>(rsp);
+    return data.versions ?? [];
+  }
+
+  /**
+   * Download the raw bytes of a specific historical object version.
+   */
+  async getVersionContent(
+    remoteKey: string,
+    versionId: string
+  ): Promise<ArrayBuffer> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(
+      `/v1/vaults/${encodedVault}/versions/content?key=${encodeURIComponent(
+        remoteKey
+      )}&versionId=${encodeURIComponent(versionId)}`,
+      { method: "GET" }
+    );
+    return rsp.arrayBuffer;
+  }
+
+  /**
+   * List soft-deleted objects in the vault's remote trash.
+   */
+  async listTrash(): Promise<RemoteTrashItem[]> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    const rsp = await this.doRequest(`/v1/vaults/${encodedVault}/trash`, {
+      method: "GET",
+    });
+    const data = parseJsonResponse<{ items?: RemoteTrashItem[] }>(rsp);
+    return data.items ?? [];
+  }
+
+  /**
+   * Restore a soft-deleted object from remote trash back to live storage.
+   */
+  async restoreFromTrash(remoteKey: string, trashId?: string): Promise<void> {
+    const vaultId = this.activeVaultId || this.configuredVaultId || "default";
+    const encodedVault = encodeURIComponent(vaultId);
+    await this.doRequest(`/v1/vaults/${encodedVault}/trash/restore`, {
+      method: "POST",
+      contentType: "application/json",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: remoteKey,
+        ...(trashId ? { trashId } : {}),
+      }),
+    });
   }
 
   /**

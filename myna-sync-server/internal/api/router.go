@@ -3,12 +3,16 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,11 +22,15 @@ import (
 )
 
 const (
-	defaultListLimit  = 1000
-	maxListLimit      = 1000
-	maxChunkSizeBytes = 5 * 1024 * 1024
-	maxJSONBodyBytes  = 1 * 1024 * 1024
-	uploadTokenTTL    = 24 * time.Hour
+	defaultListLimit          = 1000
+	maxListLimit              = 1000
+	maxChunkSizeBytes         = 5 * 1024 * 1024
+	maxJSONBodyBytes          = 1 * 1024 * 1024
+	uploadTokenTTL            = 24 * time.Hour
+	defaultTrashRetentionDays = 30
+	defaultMaxVersions        = 10
+	historyPrefix             = "_history/"
+	trashPrefix               = "_trash/"
 )
 
 type contextKey int
@@ -30,10 +38,12 @@ type contextKey int
 const principalContextKey contextKey = iota
 
 type router struct {
-	store         storage.BlobStore
-	authenticator auth.Authenticator
-	uploadSecret  []byte
-	now           func() time.Time
+	store              storage.BlobStore
+	authenticator      auth.Authenticator
+	uploadSecret       []byte
+	now                func() time.Time
+	trashRetentionDays int
+	maxVersions        int
 }
 
 // NewRouter constructs the /v1 HTTP handler backed by store and authenticator.
@@ -45,11 +55,22 @@ func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, upload
 		}
 	}
 
+	trashRetentionDays := defaultTrashRetentionDays
+	if cfg.trashRetentionDays != nil {
+		trashRetentionDays = *cfg.trashRetentionDays
+	}
+	maxVersions := defaultMaxVersions
+	if cfg.maxVersions != nil {
+		maxVersions = *cfg.maxVersions
+	}
+
 	rt := &router{
-		store:         store,
-		authenticator: authenticator,
-		uploadSecret:  bytes.Clone(uploadSecret),
-		now:           time.Now,
+		store:              store,
+		authenticator:      authenticator,
+		uploadSecret:       bytes.Clone(uploadSecret),
+		now:                time.Now,
+		trashRetentionDays: trashRetentionDays,
+		maxVersions:        maxVersions,
 	}
 	limiter := newAuthFailureLimiter(cfg.authFailRate, cfg.authFailBurst)
 
@@ -62,6 +83,10 @@ func NewRouter(store storage.BlobStore, authenticator auth.Authenticator, upload
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/state", rt.handleGetVaultState)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/stats", rt.handleGetVaultStats)
 	mux.HandleFunc("POST /v1/vaults/{vaultId}/rename", rt.handleRenameVault)
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/versions", rt.handleListVersions)
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/versions/content", rt.handleGetVersionContent)
+	mux.HandleFunc("GET /v1/vaults/{vaultId}/trash", rt.handleListTrash)
+	mux.HandleFunc("POST /v1/vaults/{vaultId}/trash/restore", rt.handleRestoreTrash)
 	mux.HandleFunc("DELETE /v1/vaults/{vaultId}", rt.handleDeleteVault)
 	mux.HandleFunc("GET /v1/vaults/{vaultId}/objects", rt.handleListObjects)
 	mux.HandleFunc("HEAD /v1/vaults/{vaultId}/objects", rt.handleHeadObject)
@@ -345,7 +370,7 @@ func (rt *router) handleListObjects(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		relKey := strings.TrimPrefix(blob.Key, vaultPrefix)
-		if relKey == VaultMarkerName || strings.HasSuffix(relKey, "/"+VaultMarkerName) {
+		if isInternalVaultKey(relKey) {
 			continue
 		}
 		objects = append(objects, blobInfoToObjectEntity(relKey, &blob))
@@ -480,6 +505,11 @@ func (rt *router) handlePutObjectContent(w http.ResponseWriter, r *http.Request)
 		contentType = "application/octet-stream"
 	}
 
+	if err := rt.archiveExistingObject(r.Context(), p.UserID, vaultID, fullKey, sanitizedKey, historyPrefix); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to archive previous object version")
+		return
+	}
+
 	info, err := rt.store.Put(r.Context(), fullKey, body, contentLength, contentType, meta)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -504,9 +534,14 @@ func (rt *router) handleDeleteObject(w http.ResponseWriter, r *http.Request) {
 	vaultID := r.PathValue("vaultId")
 	rawKey := r.URL.Query().Get("key")
 
-	fullKey, _, err := resolveTenantKey(p.UserID, vaultID, rawKey)
+	fullKey, sanitizedKey, err := resolveTenantKey(p.UserID, vaultID, rawKey)
 	if err != nil {
 		writeKeyResolutionError(w, err)
+		return
+	}
+
+	if err := rt.archiveExistingObject(r.Context(), p.UserID, vaultID, fullKey, sanitizedKey, trashPrefix); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to archive deleted object")
 		return
 	}
 
@@ -669,6 +704,11 @@ func (rt *router) handleCompleteUpload(w http.ResponseWriter, r *http.Request) {
 	fullKey, sanitizedKey, err := resolveTenantKey(p.UserID, vaultID, payload.Key)
 	if err != nil {
 		writeKeyResolutionError(w, err)
+		return
+	}
+
+	if err := rt.archiveExistingObject(r.Context(), p.UserID, vaultID, fullKey, sanitizedKey, historyPrefix); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to archive previous object version")
 		return
 	}
 
@@ -1040,10 +1080,7 @@ func (rt *router) handleGetVaultStats(w http.ResponseWriter, r *http.Request) {
 			}
 			hasAnyBlob = true
 			relKey := strings.TrimPrefix(blob.Key, vaultPrefix)
-			if relKey == VaultMarkerName || strings.HasSuffix(relKey, "/"+VaultMarkerName) {
-				continue
-			}
-			if strings.HasPrefix(relKey, "_uploads/") || strings.HasPrefix(relKey, "_system/") {
+			if isInternalVaultKey(relKey) {
 				continue
 			}
 			objectCount++
@@ -1224,4 +1261,357 @@ func (rt *router) handleRenameVault(w http.ResponseWriter, r *http.Request) {
 		ID:        newID,
 		CreatedAt: newMarker.CreatedAt,
 	})
+}
+
+func isInternalVaultKey(relKey string) bool {
+	if relKey == VaultMarkerName || strings.HasSuffix(relKey, "/"+VaultMarkerName) {
+		return true
+	}
+	return strings.HasPrefix(relKey, "_uploads/") ||
+		strings.HasPrefix(relKey, "_system/") ||
+		strings.HasPrefix(relKey, historyPrefix) ||
+		strings.HasPrefix(relKey, trashPrefix)
+}
+
+func newArchiveSnapshotID(now time.Time) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%016d-%s", now.UTC().UnixMilli(), hex.EncodeToString(b[:]))
+}
+
+func (rt *router) archiveExistingObject(ctx context.Context, userID, vaultID, fullKey, sanitizedKey, archiveKind string) error {
+	if archiveKind == historyPrefix && rt.maxVersions <= 0 {
+		return nil
+	}
+	rc, info, err := rt.store.Get(ctx, fullKey, nil)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			return nil
+		}
+		return err
+	}
+	defer rc.Close()
+
+	ct := "application/octet-stream"
+	var size int64 = -1
+	meta := map[string]string{}
+	if info != nil {
+		if info.ContentType != "" {
+			ct = info.ContentType
+		}
+		size = info.Size
+		for k, v := range info.Metadata {
+			meta[k] = v
+		}
+	}
+
+	snapID := newArchiveSnapshotID(rt.now())
+	archiveKey := TenantVaultPrefix(userID, vaultID) + archiveKind + sanitizedKey + "/" + snapID
+	if _, err := rt.store.Put(ctx, archiveKey, rc, size, ct, meta); err != nil {
+		return err
+	}
+
+	if archiveKind == historyPrefix && rt.maxVersions > 0 {
+		_ = rt.pruneHistoryVersions(ctx, userID, vaultID, sanitizedKey)
+	}
+	return nil
+}
+
+func (rt *router) pruneHistoryVersions(ctx context.Context, userID, vaultID, sanitizedKey string) error {
+	prefix := TenantVaultPrefix(userID, vaultID) + historyPrefix + sanitizedKey + "/"
+	var blobs []storage.BlobInfo
+	cursor := ""
+	for {
+		res, err := rt.store.List(ctx, storage.ListOptions{
+			Prefix: prefix,
+			Cursor: cursor,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			return err
+		}
+		blobs = append(blobs, res.Blobs...)
+		if !res.Truncated || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	if len(blobs) <= rt.maxVersions {
+		return nil
+	}
+	sort.Slice(blobs, func(i, j int) bool {
+		return blobs[i].Key < blobs[j].Key
+	})
+	excess := len(blobs) - rt.maxVersions
+	for i := 0; i < excess; i++ {
+		_ = rt.store.Delete(ctx, blobs[i].Key)
+	}
+	return nil
+}
+
+func extractArchiveTimestamps(info storage.BlobInfo) (mtimeCli, ctimeCli int64, tsStr string) {
+	if info.Metadata != nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(info.Metadata["mtime"]), 10, 64); err == nil {
+			mtimeCli = v
+		}
+		if v, err := strconv.ParseInt(strings.TrimSpace(info.Metadata["ctime"]), 10, 64); err == nil {
+			ctimeCli = v
+		}
+	}
+	if !info.LastModified.IsZero() {
+		tsStr = info.LastModified.UTC().Format(time.RFC3339)
+	}
+	return mtimeCli, ctimeCli, tsStr
+}
+
+func (rt *router) handleListVersions(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	rawKey := r.URL.Query().Get("key")
+
+	_, sanitizedKey, err := resolveTenantKey(p.UserID, vaultID, rawKey)
+	if err != nil {
+		writeKeyResolutionError(w, err)
+		return
+	}
+
+	prefix := TenantVaultPrefix(p.UserID, vaultID) + historyPrefix + sanitizedKey + "/"
+	var versions []VersionInfo
+	cursor := ""
+	for {
+		res, err := rt.store.List(r.Context(), storage.ListOptions{
+			Prefix: prefix,
+			Cursor: cursor,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to list object versions")
+			return
+		}
+		for _, blob := range res.Blobs {
+			if !strings.HasPrefix(blob.Key, prefix) {
+				continue
+			}
+			versionID := strings.TrimPrefix(blob.Key, prefix)
+			if versionID == "" || strings.Contains(versionID, "/") {
+				continue
+			}
+			mtimeCli, ctimeCli, createdAt := extractArchiveTimestamps(blob)
+			versions = append(versions, VersionInfo{
+				VersionID: versionID,
+				Key:       sanitizedKey,
+				Size:      blob.Size,
+				ETag:      blob.ETag,
+				CreatedAt: createdAt,
+				MTimeCli:  mtimeCli,
+				CTimeCli:  ctimeCli,
+			})
+		}
+		if !res.Truncated || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+
+	sort.Slice(versions, func(i, j int) bool {
+		return versions[i].VersionID > versions[j].VersionID
+	})
+	if versions == nil {
+		versions = []VersionInfo{}
+	}
+
+	WriteJSON(w, http.StatusOK, ListVersionsResponse{
+		Key:      sanitizedKey,
+		Versions: versions,
+	})
+}
+
+func (rt *router) handleGetVersionContent(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	rawKey := r.URL.Query().Get("key")
+	versionID := strings.TrimSpace(r.URL.Query().Get("versionId"))
+
+	_, sanitizedKey, err := resolveTenantKey(p.UserID, vaultID, rawKey)
+	if err != nil {
+		writeKeyResolutionError(w, err)
+		return
+	}
+	if versionID == "" || strings.ContainsAny(versionID, "/\\\x00") || versionID == "." || versionID == ".." {
+		WriteError(w, http.StatusBadRequest, "bad_request", "invalid versionId")
+		return
+	}
+
+	archiveKey := TenantVaultPrefix(p.UserID, vaultID) + historyPrefix + sanitizedKey + "/" + versionID
+	rc, info, err := rt.store.Get(r.Context(), archiveKey, nil)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			WriteError(w, http.StatusNotFound, "not_found", "version not found")
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to get version content")
+		return
+	}
+	defer rc.Close()
+
+	setObjectResponseHeaders(w, info)
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, rc)
+}
+
+func (rt *router) handleListTrash(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid vault id")
+		return
+	}
+
+	prefix := TenantVaultPrefix(p.UserID, vaultID) + trashPrefix
+	now := rt.now().UTC()
+	var items []TrashItem
+	cursor := ""
+	for {
+		res, err := rt.store.List(r.Context(), storage.ListOptions{
+			Prefix: prefix,
+			Cursor: cursor,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to list trash")
+			return
+		}
+		for _, blob := range res.Blobs {
+			if !strings.HasPrefix(blob.Key, prefix) {
+				continue
+			}
+			rel := strings.TrimPrefix(blob.Key, prefix)
+			trashID := path.Base(rel)
+			origKey := strings.TrimSuffix(rel, "/"+trashID)
+			if origKey == "" || origKey == rel || trashID == "" {
+				continue
+			}
+			if rt.trashRetentionDays > 0 && !blob.LastModified.IsZero() {
+				if now.Sub(blob.LastModified) > time.Duration(rt.trashRetentionDays)*24*time.Hour {
+					_ = rt.store.Delete(r.Context(), blob.Key)
+					continue
+				}
+			}
+			mtimeCli, ctimeCli, deletedAt := extractArchiveTimestamps(blob)
+			items = append(items, TrashItem{
+				TrashID:   trashID,
+				Key:       origKey,
+				Size:      blob.Size,
+				ETag:      blob.ETag,
+				DeletedAt: deletedAt,
+				MTimeCli:  mtimeCli,
+				CTimeCli:  ctimeCli,
+			})
+		}
+		if !res.Truncated || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].TrashID > items[j].TrashID
+	})
+	if items == nil {
+		items = []TrashItem{}
+	}
+
+	WriteJSON(w, http.StatusOK, ListTrashResponse{Items: items})
+}
+
+func (rt *router) handleRestoreTrash(w http.ResponseWriter, r *http.Request) {
+	p := principalFromContext(r.Context())
+	vaultID := r.PathValue("vaultId")
+	if err := ValidateVaultID(vaultID); err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_vault_id", "invalid vault id")
+		return
+	}
+
+	var req RestoreTrashRequest
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		WriteError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+
+	fullKey, sanitizedKey, err := resolveTenantKey(p.UserID, vaultID, req.Key)
+	if err != nil {
+		writeKeyResolutionError(w, err)
+		return
+	}
+
+	trashID := strings.TrimSpace(req.TrashID)
+	itemPrefix := TenantVaultPrefix(p.UserID, vaultID) + trashPrefix + sanitizedKey + "/"
+	if trashID == "" {
+		res, err := rt.store.List(r.Context(), storage.ListOptions{
+			Prefix: itemPrefix,
+			Limit:  defaultListLimit,
+		})
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "internal_error", "failed to inspect trash")
+			return
+		}
+		var newest string
+		for _, blob := range res.Blobs {
+			id := strings.TrimPrefix(blob.Key, itemPrefix)
+			if id != "" && !strings.Contains(id, "/") && id > newest {
+				newest = id
+			}
+		}
+		if newest == "" {
+			WriteError(w, http.StatusNotFound, "not_found", "trashed object not found")
+			return
+		}
+		trashID = newest
+	} else if strings.ContainsAny(trashID, "/\\\x00") || trashID == "." || trashID == ".." {
+		WriteError(w, http.StatusBadRequest, "bad_request", "invalid trashId")
+		return
+	}
+
+	trashKey := itemPrefix + trashID
+	rc, info, err := rt.store.Get(r.Context(), trashKey, nil)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			WriteError(w, http.StatusNotFound, "not_found", "trashed object not found")
+			return
+		}
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to read trashed object")
+		return
+	}
+
+	if err := rt.archiveExistingObject(r.Context(), p.UserID, vaultID, fullKey, sanitizedKey, historyPrefix); err != nil {
+		_ = rc.Close()
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to archive existing object before restore")
+		return
+	}
+
+	ct := "application/octet-stream"
+	var size int64 = -1
+	var meta map[string]string
+	if info != nil {
+		if info.ContentType != "" {
+			ct = info.ContentType
+		}
+		size = info.Size
+		meta = info.Metadata
+	}
+	restoredInfo, putErr := rt.store.Put(r.Context(), fullKey, rc, size, ct, meta)
+	_ = rc.Close()
+	if putErr != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to restore object")
+		return
+	}
+
+	_ = rt.store.Delete(r.Context(), trashKey)
+	if err := rt.bumpVaultRevision(r.Context(), p.UserID, vaultID); err != nil {
+		WriteError(w, http.StatusInternalServerError, "internal_error", "failed to update vault revision")
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, blobInfoToObjectEntity(sanitizedKey, restoredInfo))
 }

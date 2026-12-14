@@ -60,7 +60,7 @@ func SanitizeObjectKey(raw string) (string, error) {
 	}
 
 	first := segments[0]
-	if first == "_system" || first == "_uploads" || first == VaultMarkerName {
+	if first == "_system" || first == "_uploads" || first == "_history" || first == "_trash" || first == VaultMarkerName {
 		return "", ErrInvalidObjectKey
 	}
 
