@@ -230,7 +230,13 @@ describe("Remote Version History & Soft-Delete Trash (#24 / #48)", () => {
     await writeVaultFile(vaultA, "secret.md", "Secret v2");
     await triggerSyncAndWait();
 
-    fs.unlinkSync(path.join(vaultA, "to-trash.md"));
+    await browser.execute(async () => {
+      const app = (window as any).app;
+      const f = app.vault.getAbstractFileByPath("to-trash.md");
+      if (f) {
+        await app.vault.delete(f);
+      }
+    });
     await triggerSyncAndWait();
 
     // Seed an undecryptable trash item directly on the server (simulating another password)

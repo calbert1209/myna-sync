@@ -179,6 +179,7 @@ export class MynaSyncPlugin extends Plugin {
     vaultId: string;
     revision?: number;
     etag?: string;
+    localFingerprint?: string;
   };
   i18n!: I18n;
   vaultRandomID!: string;
@@ -245,6 +246,8 @@ export class MynaSyncPlugin extends Plugin {
       triggerSource === "auto" &&
       !this.hasLocalDirtyEventsSinceLastSync &&
       this.lastSyncedVaultState !== undefined &&
+      this.lastSyncedVaultState.localFingerprint ===
+        this.computeLocalVaultFingerprint() &&
       fsRemote instanceof FakeFsRemote
     ) {
       const targetVaultId = resolvedSettings.remote.vaultId || "default";
@@ -608,6 +611,7 @@ export class MynaSyncPlugin extends Plugin {
               vaultId: state.vaultId,
               revision: state.revision,
               etag: state.etag,
+              localFingerprint: this.computeLocalVaultFingerprint(),
             };
           }
         } catch (err) {
@@ -1056,6 +1060,14 @@ export class MynaSyncPlugin extends Plugin {
         ? "Sync on edit enabled"
         : "Sync on edit disabled"
     );
+  }
+
+  private computeLocalVaultFingerprint(): string {
+    const files = this.app?.vault?.getFiles?.() ?? [];
+    return files
+      .map((f) => `${f.path}:${f.stat?.mtime ?? 0}:${f.stat?.size ?? 0}`)
+      .sort()
+      .join("|");
   }
 
   private shouldIgnoreEditPath(filePath: string): boolean {
